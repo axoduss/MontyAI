@@ -21,6 +21,7 @@ __pycache__/
 #other
 voices/
 backup/
+DEV/
 it_IT-paola-medium.onnx
 it_IT-paola-medium.onnx.json
 it_IT-riccardo-x_low.onnx
