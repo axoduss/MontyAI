@@ -691,8 +691,9 @@ void sendRobotTwinState() {
   screen["progress_label"] = display.state.progressLabel;
   xSemaphoreGive(display.mutex);
 
-  // Display text can contain four full lines; leave enough room for valid JSON.
-  char payload[1536];
+  // Display text can contain four full lines; keep the buffer out of the
+  // 4 KB sensor-task stack to avoid a task stack overflow.
+  static char payload[1536];
   const size_t length = serializeJson(doc, payload, sizeof(payload));
   if (length > 0 && length < sizeof(payload)) {
     wsCmd.sendTXT((uint8_t*)payload, length);
