@@ -1,12 +1,43 @@
 """Skill: Ricerca web via DuckDuckGo."""
 
-import re
+from html.parser import HTMLParser
 from typing import Any, Dict
 import httpx
 import logging
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from .base import BaseSkill
 
 log = logging.getLogger("robot.skills.search")
+
+
+class _DDGResultParser(HTMLParser):
+    """Estrae i link titolo dei risultati senza dipendere dalla loro formattazione interna."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results = []
+        self._href = None
+        self._title_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "a" or self._href is not None:
+            return
+        attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if "result__a" in classes and attrs.get("href"):
+            self._href = attrs["href"]
+            self._title_parts = []
+
+    def handle_data(self, data):
+        if self._href is not None:
+            self._title_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "a" and self._href is not None:
+            title = " ".join("".join(self._title_parts).split())
+            self.results.append((self._href, title))
+            self._href = None
+            self._title_parts = []
 
 
 class WebSearchSkill(BaseSkill):
@@ -33,6 +64,7 @@ class WebSearchSkill(BaseSkill):
         if not query:
             return {"success": False, "error": "Query vuota"}
         try:
+            limit = max(1, min(10, int(limit)))
             async with httpx.AsyncClient(
                 timeout=10.0, follow_redirects=True
             ) as client:
@@ -46,41 +78,34 @@ class WebSearchSkill(BaseSkill):
                 )
                 response.raise_for_status()
 
-                matches = re.findall(
-                    r'<a[^>]+href=["\']([^"\'>]+)["\'][^>]*>([^<]+)</a>',
-                    response.text, re.IGNORECASE | re.DOTALL
-                )
+                parser = _DDGResultParser()
+                parser.feed(response.text)
 
-                # Filtra solo i risultati pertinenti (evita link di navigazione)
-                filtered_matches = []
-                for link, title in matches:
-                    # Skip link interni a DuckDuckGo
-                    if any(skip in link.lower() for skip in ['/html/', 'duckduckgo', 'yandex']):
+                results = []
+                seen_urls = set()
+                for href, title in parser.results:
+                    link = urljoin("https://duckduckgo.com", href)
+                    parsed = urlsplit(link)
+
+                    # I link dei risultati spesso passano da /l/?uddg=... .
+                    if parsed.hostname and parsed.hostname.endswith("duckduckgo.com"):
+                        target = parse_qs(parsed.query).get("uddg", [None])[0]
+                        if target:
+                            link = unquote(target)
+                            parsed = urlsplit(link)
+
+                    if parsed.scheme not in ("http", "https") or not parsed.hostname:
                         continue
-                    # Skip titoli troppo corti o vuoti
-                    if len(title.strip()) < 3:
+                    host = parsed.hostname.lower()
+                    if host.endswith("duckduckgo.com") or host.endswith("yandex.com"):
                         continue
-                    filtered_matches.append((link, title))
+                    if len(title) < 3 or link in seen_urls:
+                        continue
 
-                # Se il primo pattern non trova nulla, prova alternativa
-                if not filtered_matches:
-                    # Pattern alternativo per snippet dei risultati
-                    alt_matches = re.findall(
-                        r'class=["\']result__title["\'][^>]*href=["\']([^"\']+)[^>]*>([^<]+)',
-                        response.text, re.IGNORECASE
-                    )
-                    filtered_matches = alt_matches[:limit]
-
-                results = [
-                    {
-                        "title": title.replace("&amp;", "&")
-                                      .replace("&lt;", "<")
-                                      .replace("&gt;", ">")
-                                      .strip(),
-                        "url": link
-                    }
-                    for link, title in filtered_matches[:limit]
-                ]
+                    seen_urls.add(link)
+                    results.append({"title": title, "url": link})
+                    if len(results) >= limit:
+                        break
 
                 return {
                     "success": True,

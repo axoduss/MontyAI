@@ -183,6 +183,22 @@
   .state-listening  { color: var(--accent);   border-color: var(--accent);   text-shadow: var(--glow); animation: blink-badge .8s steps(1) infinite; }
   .state-processing { color: #ffcc00;          border-color: #ffcc00;          text-shadow: 0 0 8px #ffcc00; }
   .state-speaking   { color: #ff9f43;          border-color: #ff9f43;          text-shadow: 0 0 8px #ff9f43; }
+  .state-playing_music { color: #d78cff;        border-color: #d78cff; text-shadow: 0 0 8px #d78cff; }
+  .state-disconnesso { color: var(--accent2); border-color: var(--accent2); }
+  .oled-preview { width:220px; min-height:82px; padding:8px 12px; border:1px solid var(--border); border-radius:var(--radius); background:#020605; box-shadow:inset 0 0 14px rgba(57,255,135,.08); font-family:var(--mono); color:var(--accent3); text-align:center; }
+  .oled-preview-label { font-size:9px; color:var(--text-dim); letter-spacing:2px; margin-bottom:5px; }
+  .oled-preview-content { min-height:38px; display:flex; flex-direction:column; justify-content:center; gap:2px; font-size:11px; overflow-wrap:anywhere; }
+  .drive-state { font:10px var(--mono); color:var(--text-dim); text-align:center; }
+  .drive-state strong { color:var(--accent); }
+  .drive-state .drive-moving { color:var(--accent3); text-shadow:0  0 7px var(--accent3); }
+  .wheel-moving { stroke:var(--accent3); filter:drop-shadow(0 0 5px var(--accent3)); }
+  .dpad-btn { touch-action:none; user-select:none; }
+  .freshness-stale { color:var(--accent2) !important; }
+  .command-feedback { margin-top:5px; min-height:14px; font:10px var(--mono); color:var(--text-dim); }
+  .command-feedback[data-status="pending"] { color:#ffcc00; }
+  .command-feedback[data-status="ok"] { color:var(--accent3); }
+  .command-feedback[data-status="error"] { color:var(--accent2); }
+
 
   @keyframes blink-badge { 50% { opacity: .4; } }
 
@@ -849,6 +865,11 @@
       <span class="status-val" id="st-ws">—</span>
     </div>
 
+    <div class="status-row"><span class="status-key">TELEMETRIA ROBOT</span><span class="status-val" id="st-telemetry-age">IN ATTESA</span></div>
+    <div class="status-row"><span class="status-key">SENSORI</span><span class="status-val" id="st-sensor-age">IN ATTESA</span></div>
+    <div class="status-row"><span class="status-key">WI-FI / RSSI</span><span class="status-val" id="st-wifi-rssi">-</span></div>
+    <div class="status-row"><span class="status-key">UPTIME</span><span class="status-val" id="st-uptime">-</span></div>
+
     <div style="margin-top:24px;">
       <div class="panel-title">// LAST TRANSCRIPT</div>
       <div id="last-transcript" style="font-family:var(--mono);font-size:12px;color:var(--accent3);min-height:40px;line-height:1.6;">—</div>
@@ -892,6 +913,15 @@
         <!-- Pinza -->
         <rect x="84" y="225" width="32" height="8" rx="3" fill="#0d1319" stroke="#1a2535" stroke-width="1.5" id="gripper"/>
       </svg>
+    </div>
+
+    <div class="oled-preview" aria-label="Contenuto attuale del display del robot">
+      <div class="oled-preview-label">OLED - <span id="twin-display-mode">EYES</span></div>
+      <div class="oled-preview-content" id="twin-display-content">NEUTRAL / CENTER</div>
+    </div>
+    <div class="drive-state">MOTORI - <strong id="twin-drive-state">STOP</strong>
+      &nbsp; L <span id="twin-motor-left">0</span>
+      &nbsp; R <span id="twin-motor-right">0</span>
     </div>
 
     <!-- LED strip -->
@@ -1049,6 +1079,7 @@
         <input type="text" class="text-cmd-input" id="text-input" placeholder="es. vai avanti e accendi il led verde">
         <button class="btn btn-primary" onclick="sendTextCmd()">▶</button>
       </div>
+      <div id="command-feedback" class="command-feedback" data-status="idle" aria-live="polite">Nessun comando in attesa</div>
     </div>
 
     <!-- MOTORI -->
@@ -1074,17 +1105,17 @@
       <div class="dpad-container">
         <div class="dpad-row">
           <div class="dpad-spacer"></div>
-          <button class="btn dpad-btn dpad-up" onmousedown="motorCmd('move_forward')" onmouseup="motorCmd('stop')" ontouchstart="motorCmd('move_forward')" ontouchend="motorCmd('stop')">▲<span>FWD</span></button>
+          <button class="btn dpad-btn dpad-up" onpointerdown="motorPress(event, 'move_forward')" onpointerup="motorRelease(event)" onpointercancel="motorRelease(event)" onlostpointercapture="motorRelease(event)">▲<span>FWD</span></button>
           <div class="dpad-spacer"></div>
         </div>
         <div class="dpad-row">
-          <button class="btn dpad-btn dpad-left" onmousedown="motorCmd('turn_left')" onmouseup="motorCmd('stop')" ontouchstart="motorCmd('turn_left')" ontouchend="motorCmd('stop')">◄<span>LEFT</span></button>
+          <button class="btn dpad-btn dpad-left" onpointerdown="motorPress(event, 'turn_left')" onpointerup="motorRelease(event)" onpointercancel="motorRelease(event)" onlostpointercapture="motorRelease(event)">◄<span>LEFT</span></button>
           <button class="btn dpad-btn dpad-center btn-danger" onclick="motorCmd('stop')">■<span>STOP</span></button>
-          <button class="btn dpad-btn dpad-right" onmousedown="motorCmd('turn_right')" onmouseup="motorCmd('stop')" ontouchstart="motorCmd('turn_right')" ontouchend="motorCmd('stop')">►<span>RIGHT</span></button>
+          <button class="btn dpad-btn dpad-right" onpointerdown="motorPress(event, 'turn_right')" onpointerup="motorRelease(event)" onpointercancel="motorRelease(event)" onlostpointercapture="motorRelease(event)">►<span>RIGHT</span></button>
         </div>
         <div class="dpad-row">
           <div class="dpad-spacer"></div>
-          <button class="btn dpad-btn dpad-down" onmousedown="motorCmd('move_backward')" onmouseup="motorCmd('stop')" ontouchstart="motorCmd('move_backward')" ontouchend="motorCmd('stop')">▼<span>REV</span></button>
+          <button class="btn dpad-btn dpad-down" onpointerdown="motorPress(event, 'move_backward')" onpointerup="motorRelease(event)" onpointercancel="motorRelease(event)" onlostpointercapture="motorRelease(event)">▼<span>REV</span></button>
           <div class="dpad-spacer"></div>
         </div>
       </div>
@@ -1238,6 +1269,11 @@
 // ─── STATO ───────────────────────────────────────────
 let ws = null;
 let currentLed = { r: 0, g: 0, b: 0 };
+let lastRobotStateAt = 0;
+let lastSensorAt = 0;
+let heldMotorCommand = false;
+let commandFeedbackTimer = null;
+let pendingCommandName = null;
 let vuAnimId   = null;
 let vuActive   = false;
 let motorHoldMode = false;  // true quando DUR=0 (muovi finché tieni premuto)
@@ -1280,6 +1316,10 @@ document.addEventListener('DOMContentLoaded', () => {
   updateState('disconnesso');
   setDotState('dot-ws', false);
   updateMotorSliders();
+  updateTwinFreshness();
+  setInterval(updateTwinFreshness, 1000);
+  window.addEventListener('blur', stopHeldMotor);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopHeldMotor(); });
 
   document.getElementById('text-input').addEventListener('keydown', e => {
     if (e.key === 'Enter') sendTextCmd();
@@ -1315,30 +1355,39 @@ function connectWS() {
   if (ws) ws.close();
 
   log('dashboard_connect', `Connessione a ${url}...`);
-  ws = new WebSocket(url);
+  const socket = new WebSocket(url);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (ws !== socket) return;
     setDotState('dot-ws', true);
     document.getElementById('st-ws').textContent = 'OK';
     log('dashboard_connected', 'WebSocket connessa.');
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return;
     setDotState('dot-ws', false);
-    document.getElementById('st-ws').textContent = '—';
+    document.getElementById('st-ws').textContent = 'DISCONNESSO';
+    updateState('disconnesso');
     log('dashboard_disconnected', 'WebSocket disconnessa.');
     ws = null;
   };
 
-  ws.onerror = () => {
-    setDotState('dot-ws', 'err');
-    log('error', 'Errore WebSocket.');
+  socket.onerror = () => {
+    if (ws === socket) {
+      setDotState('dot-ws', 'err');
+      log('error', 'Errore WebSocket.');
+    }
   };
 
-  ws.onmessage = e => handleMessage(JSON.parse(e.data));
+  socket.onmessage = e => {
+    if (ws === socket) handleMessage(JSON.parse(e.data));
+  };
 }
 
 function disconnectWS() {
+  stopHeldMotor();
   if (ws) ws.close();
 }
 
@@ -1347,8 +1396,16 @@ function handleMessage(data) {
 
   // Init
   if (type === 'init') {
-    updateState(data.state);
-    updateLed(data.led_color);
+    updateState(data.state || 'idle');
+    if (data.robot_state && Object.keys(data.robot_state).length) {
+      renderRobotState(data.robot_state, data.robot_state_updated_at);
+    } else if (data.led_color) {
+      updateLed(data.led_color);
+    }
+    if (data.sensor_data && Object.keys(data.sensor_data).length) {
+      updateSensorDisplay(data.sensor_data);
+      lastSensorAt = Date.parse(data.sensor_data_updated_at || '') || 0;
+    }
     setDotState('dot-audio', data.esp32_audio);
     setDotState('dot-cmd',   data.esp32_cmd);
     document.getElementById('st-esp-audio').textContent = data.esp32_audio ? 'OK' : '—';
@@ -1373,15 +1430,13 @@ function handleMessage(data) {
   }
 
   // Aggiornamenti
-  if (type === 'state_change') {
-    updateState(data.state);
-  }
-  if (type === 'command_sent' && data.cmd === 'set_led') {
-    updateLed(data.params);
-  }
-  if (type === 'command_sent' && data.cmd === 'set_led_off') {
-    updateLed({ r: 0, g: 0, b: 0 });
-  }
+  if (type === 'command_sent') showCommandPending(data);
+  if (type === 'esp32_ack') showCommandAck(data);
+  if (type === 'move_blocked') setCommandFeedback(`Bloccato: ${data.reason || 'movimento'}`, 'error');
+  if (type === 'state_change') updateState(data.state);
+  if (type === 'robot_state') renderRobotState(data, data.ts || data.updated_at);
+  if (type === 'led_state') updateLeds(data.leds);
+
   if (type === 'stt_result') {
     document.getElementById('last-transcript').textContent = data.text || '—';
   }
@@ -1415,6 +1470,7 @@ function handleMessage(data) {
   
   // ── Eventi sensori ──
   if (type === 'sensor_data') {
+    lastSensorAt = Date.parse(data.ts || '') || Date.now();
     updateSensorDisplay(data);
     return; // non loggare (troppo frequente)
   }
@@ -1489,6 +1545,38 @@ function handleMessage(data) {
 }
 
 // ─── UI UPDATE ────────────────────────────────────────
+function setCommandFeedback(text, status) {
+  const el = document.getElementById('command-feedback');
+  if (!el) return;
+  el.textContent = text;
+  el.dataset.status = status;
+}
+
+function showCommandPending(data) {
+  const command = data.cmd || 'comando';
+  pendingCommandName = command;
+  if (commandFeedbackTimer) clearTimeout(commandFeedbackTimer);
+  if (data.sent === false) {
+    setCommandFeedback(`Non inviato: ${command}`, 'error');
+    pendingCommandName = null;
+    return;
+  }
+  setCommandFeedback(`In attesa di conferma: ${command}`, 'pending');
+  commandFeedbackTimer = setTimeout(() => {
+    if (pendingCommandName === command) {
+      setCommandFeedback(`Nessun ACK ricevuto: ${command}`, 'error');
+      pendingCommandName = null;
+    }
+  }, 3000);
+}
+
+function showCommandAck(data) {
+  if (!pendingCommandName || data.ack !== pendingCommandName) return;
+  if (commandFeedbackTimer) clearTimeout(commandFeedbackTimer);
+  setCommandFeedback(`Confermato: ${data.ack}`, 'ok');
+  pendingCommandName = null;
+}
+
 function updateState(state) {
   document.getElementById('st-state').textContent = state.toUpperCase();
 
@@ -1507,23 +1595,105 @@ function updateState(state) {
 
 function updateLed(color) {
   if (!color) return;
-  currentLed = { r: color.r || 0, g: color.g || 0, b: color.b || 0 };
-  const css = `rgb(${currentLed.r},${currentLed.g},${currentLed.b})`;
-  const glow = currentLed.r + currentLed.g + currentLed.b > 20
-    ? `0 0 14px rgb(${currentLed.r},${currentLed.g},${currentLed.b})`
-    : 'none';
+  updateLeds(Array.from({ length: 4 }, () => ({ r: color.r || 0, g: color.g || 0, b: color.b || 0 })));
+}
 
-  for (let i = 0; i < 4; i++) {
+function updateLeds(leds, brightness = 255) {
+  if (!Array.isArray(leds)) return;
+  const colors = Array.from({ length: 4 }, (_, i) => {
+    const c = leds[i] || { r: 0, g: 0, b: 0 };
+    return { r: Number(c.r) || 0, g: Number(c.g) || 0, b: Number(c.b) || 0 };
+  });
+  colors.forEach((c, i) => {
     const dot = document.getElementById(`led${i}`);
-    dot.style.background = css;
-    dot.style.boxShadow  = glow;
-    dot.style.borderColor = currentLed.r + currentLed.g + currentLed.b > 20 ? 'transparent' : 'var(--border)';
-  }
-
+    if (!dot) return;
+    const active = c.r + c.g + c.b > 0;
+    dot.style.background = `rgb(${c.r},${c.g},${c.b})`;
+    dot.style.opacity = String(Math.max(0.08, Math.min(1, brightness / 255)));
+    dot.style.boxShadow = active ? `0 0 14px rgb(${c.r},${c.g},${c.b})` : 'none';
+    dot.style.borderColor = active ? 'transparent' : 'var(--border)';
+  });
+  const allEqual = colors.every(c => c.r === colors[0].r && c.g === colors[0].g && c.b === colors[0].b);
+  currentLed = allEqual ? colors[0] : { r: 0, g: 0, b: 0 };
   const preview = document.getElementById('st-led-preview');
-  preview.style.background = css;
-  document.getElementById('st-led-val').textContent =
-    `rgb(${currentLed.r},${currentLed.g},${currentLed.b})`;
+  preview.style.background = `linear-gradient(90deg, ${colors.map(c => `rgb(${c.r},${c.g},${c.b})`).join(', ')})`;
+  document.getElementById('st-led-val').textContent = colors.map((c, i) => `L${i} #${[c.r,c.g,c.b].map(v => v.toString(16).padStart(2,'0')).join('')}`).join(' ');
+}
+
+function renderRobotState(snapshot, receivedAt) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  if (snapshot.state) updateState(snapshot.state);
+  if (Array.isArray(snapshot.leds)) updateLeds(snapshot.leds, snapshot.led_brightness ?? 255);
+
+  const motors = snapshot.motors || {};
+  const left = Number(motors.left_speed) || 0;
+  const right = Number(motors.right_speed) || 0;
+  setEl('twin-motor-left', String(left));
+  setEl('twin-motor-right', String(right));
+  const direction = motors.direction || (motors.running ? 'moving' : 'stop');
+  const drive = document.getElementById('twin-drive-state');
+  if (drive) {
+    drive.textContent = direction.toUpperCase();
+    drive.classList.toggle('drive-moving', Boolean(motors.running));
+  }
+  ['wheel-l', 'wheel-r'].forEach(id => {
+    const wheel = document.getElementById(id);
+    if (wheel) wheel.classList.toggle('wheel-moving', Boolean(motors.running));
+  });
+
+  updateDisplayPreview(snapshot.display || {});
+  if (Number.isFinite(Number(snapshot.wifi_rssi)) && snapshot.wifi_rssi !== 0) {
+    setEl('st-wifi-rssi', `${snapshot.wifi_rssi} dBm`);
+  } else {
+    setEl('st-wifi-rssi', 'OFFLINE');
+  }
+  if (snapshot.uptime_ms !== undefined) setEl('st-uptime', formatUptime(snapshot.uptime_ms));
+  lastRobotStateAt = Date.parse(receivedAt || snapshot.updated_at || '') || Date.now();
+}
+
+function updateDisplayPreview(display) {
+  const mode = display.mode || 'eyes';
+  setEl('twin-display-mode', mode.toUpperCase());
+  let lines = [];
+  if (mode === 'eyes') lines = [(display.expression || 'neutral').toUpperCase(), `SGUARDO ${(display.look || 'center').toUpperCase()}`];
+  else if (mode === 'text' || mode === 'split') lines = [display.line1, display.line2, display.line3, display.line4].filter(Boolean);
+  else if (mode === 'icon') lines = [`ICONA ${display.icon_id ?? 0}`, display.icon_text || ''];
+  else if (mode === 'progress') lines = [display.progress_label || 'PROGRESSO', `${Number(display.progress) || 0}%`];
+  else lines = [mode.toUpperCase()];
+  const content = document.getElementById('twin-display-content');
+  if (content) {
+    content.replaceChildren(...(lines.length ? lines : [' ']).map(text => {
+      const line = document.createElement('div');
+      line.textContent = String(text);
+      return line;
+    }));
+  }
+}
+
+function formatUptime(ms) {
+  const seconds = Math.max(0, Math.floor(Number(ms) / 1000));
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return days ? `${days}g ${hours}h` : `${hours}h ${minutes}m`;
+}
+
+function updateTwinFreshness() {
+  const now = Date.now();
+  const update = (id, timestamp, label) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (!timestamp) {
+      el.textContent = 'IN ATTESA';
+      el.classList.add('freshness-stale');
+      return;
+    }
+    const age = Math.max(0, Math.floor((now - timestamp) / 1000));
+    el.textContent = age > 3 ? `DATI VECCHI ? ${age}s` : `${label} ? ${age}s`;
+    el.classList.toggle('freshness-stale', age > 3);
+  };
+  update('st-telemetry-age', lastRobotStateAt, 'LIVE');
+  update('st-sensor-age', lastSensorAt, 'LIVE');
 }
 
 function setDotState(id, on) {
@@ -2299,6 +2469,24 @@ function motorCmd(cmd) {
   }
 
   sendManualCmd(cmd_obj);
+}
+
+function motorPress(event, cmd) {
+  event.preventDefault();
+  if (heldMotorCommand) motorCmd('stop');
+  heldMotorCommand = true;
+  try { event.currentTarget.setPointerCapture(event.pointerId); } catch (e) {}
+  motorCmd(cmd);
+}
+
+function motorRelease() {
+  if (!heldMotorCommand) return;
+  heldMotorCommand = false;
+  motorCmd('stop');
+}
+
+function stopHeldMotor() {
+  if (heldMotorCommand) motorRelease();
 }
 
 function updateMotorSliders() {

@@ -311,10 +311,13 @@ TaskHandle_t taskCmdHandle = NULL;
 // ─── STATO MOTORI ────────────────────────────────────────────────────────────
 volatile bool motorsRunning = false;
 volatile uint32_t motorStopTime = 0;  // millis() a cui fermare (0 = no timeout)
+volatile int16_t motorSpeedLeft = 0;
+volatile int16_t motorSpeedRight = 0;
 
 // Direzione corrente motori (per anticollisione intelligente)
 enum MotorDirection { MOT_DIR_STOP, MOT_DIR_FORWARD, MOT_DIR_BACKWARD, MOT_DIR_TURN };
 volatile MotorDirection motorDirection = MOT_DIR_STOP;
+const char* motorDirectionName(MotorDirection direction);
 
 // Bumper state
 volatile bool bumperLeftHit  = false;
@@ -349,6 +352,7 @@ void taskMotorWatchdog(void* param);
 void taskBumperMonitor(void* param);
 void taskDisplay(void* param);
 void taskUltrasonic(void* param);
+void sendRobotTwinState();
 
 void handleCommand(const char* json);
 int16_t computeRMS(int16_t* samples, size_t count);
@@ -386,18 +390,23 @@ void setup() {
   // Crea mutex
   stateMutex = xSemaphoreCreateMutex();
 
+  setupMotors();
+
   setupNeoPixel();
   setLedColor(10, 0, 20); // viola: boot
 
-  setupWiFi();
-  setupOTA();
+  setupBumpers();
+  
   setupI2S_Mic();
   setupI2S_Speaker();
-  setupMotors();      
-  setupBumpers();
-  setupWebSockets();
+
   setupSensors();    // Wire.begin(17, 18) — bus 0, 400kHz
   setupUltrasonic(); // Wire1_US.begin(9, 10) — bus 1, 100kHz
+  
+  setupWiFi();
+  setupOTA();
+  setupWebSockets();
+  
 
    // Display OLED
   if (!display.begin()) {
@@ -478,9 +487,31 @@ void setupWiFi() {
 // ─── OTA ─────────────────────────────────────────────────────────────────────
 void setupOTA() {
   ArduinoOTA.setHostname("robot-esp32s3");
+  ArduinoOTA.setPassword("admin123");
   ArduinoOTA.onStart([]() {
     Serial.println("[OTA] Avvio aggiornamento...");
     setLedColor(20, 10, 0);
+
+    // Disconnetti i WebSocket per liberare risorse di rete
+    wsAudio.disconnect();
+    wsCmd.disconnect();
+    wsAudioConnected = false;
+    wsCmdConnected = false;
+
+
+    
+    // Sospensione dei task FreeRTOS per evitare crash durante la scrittura in flash
+    if (taskMicHandle != NULL) vTaskSuspend(taskMicHandle);
+    if (taskSpeakerHandle != NULL) vTaskSuspend(taskSpeakerHandle);
+    if (taskStatusHandle != NULL) vTaskSuspend(taskStatusHandle);
+    if (taskMotorHandle != NULL) vTaskSuspend(taskMotorHandle);
+    if (taskBumperHandle != NULL) vTaskSuspend(taskBumperHandle);
+    if (taskCmdHandle != NULL) vTaskSuspend(taskCmdHandle);
+    if (taskDisplayHandle != NULL) vTaskSuspend(taskDisplayHandle);
+    if (taskSensorsHandle != NULL) vTaskSuspend(taskSensorsHandle);
+    if (taskUltrasonicHandle != NULL) vTaskSuspend(taskUltrasonicHandle);
+
+
   });
   ArduinoOTA.onEnd([]() {
     Serial.println("[OTA] Completato!");
@@ -561,6 +592,111 @@ void setLedColor(uint8_t r, uint8_t g, uint8_t b) {
   for (int i = 0; i < NEOPIXEL_COUNT; i++)
     strip.setPixelColor(i, strip.Color(r, g, b));
   strip.show();
+}
+
+const char* robotStateName(RobotState state) {
+  switch (state) {
+    case IDLE: return "idle";
+    case LISTENING: return "listening";
+    case PROCESSING: return "processing";
+    case SPEAKING: return "speaking";
+    case PLAYING_MUSIC: return "playing_music";
+    default: return "unknown";
+  }
+}
+
+const char* motorDirectionName(MotorDirection direction) {
+  switch (direction) {
+    case MOT_DIR_FORWARD: return "forward";
+    case MOT_DIR_BACKWARD: return "backward";
+    case MOT_DIR_TURN: return "turn";
+    default: return "stop";
+  }
+}
+
+const char* displayModeName(DisplayMode mode) {
+  switch (mode) {
+    case DMODE_TEXT: return "text";
+    case DMODE_ICON: return "icon";
+    case DMODE_PROGRESS: return "progress";
+    case DMODE_CUSTOM_GFX: return "custom_gfx";
+    case DMODE_SPLIT: return "split";
+    default: return "eyes";
+  }
+}
+
+const char* eyeExpressionName(EyeExpression expression) {
+  static const char* names[] = {
+    "neutral", "happy", "sad", "angry", "surprised", "sleepy",
+    "thinking", "love", "wink", "skeptical", "excited", "confused",
+    "blink"
+  };
+  const uint8_t index = static_cast<uint8_t>(expression);
+  return index < (sizeof(names) / sizeof(names[0])) ? names[index] : "neutral";
+}
+
+const char* lookDirectionName(LookDirection direction) {
+  switch (direction) {
+    case LOOK_LEFT: return "left";
+    case LOOK_RIGHT: return "right";
+    case LOOK_UP: return "up";
+    case LOOK_DOWN: return "down";
+    default: return "center";
+  }
+}
+
+void sendRobotTwinState() {
+  if (!wsCmdConnected) return;
+
+  JsonDocument doc;
+  doc["event"] = "robot_state";
+  doc["uptime_ms"] = millis();
+  doc["free_heap"] = ESP.getFreeHeap();
+  doc["wifi_rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  doc["led_brightness"] = strip.getBrightness();
+  doc["state"] = robotStateName(getState());
+
+  JsonArray leds = doc["leds"].to<JsonArray>();
+  for (uint8_t i = 0; i < NEOPIXEL_COUNT; i++) {
+    const uint32_t color = strip.getPixelColor(i);
+    JsonObject led = leds.add<JsonObject>();
+    led["r"] = (color >> 16) & 0xFF;
+    led["g"] = (color >> 8) & 0xFF;
+    led["b"] = color & 0xFF;
+  }
+
+  JsonObject motors = doc["motors"].to<JsonObject>();
+  motors["left_speed"] = motorSpeedLeft;
+  motors["right_speed"] = motorSpeedRight;
+  motors["running"] = motorsRunning;
+  motors["direction"] = motorDirectionName(motorDirection);
+  const uint32_t stopTime = motorStopTime;
+  const int32_t remaining = stopTime ? static_cast<int32_t>(stopTime - millis()) : 0;
+  motors["has_timeout"] = stopTime != 0;
+  motors["stop_in_ms"] = remaining > 0 ? remaining : 0;
+
+  JsonObject screen = doc["display"].to<JsonObject>();
+  xSemaphoreTake(display.mutex, portMAX_DELAY);
+  screen["mode"] = displayModeName(display.state.mode);
+  screen["expression"] = eyeExpressionName(display.state.expression);
+  screen["look"] = lookDirectionName(display.state.lookDir);
+  screen["line1"] = display.state.textLine1;
+  screen["line2"] = display.state.textLine2;
+  screen["line3"] = display.state.textLine3;
+  screen["line4"] = display.state.textLine4;
+  screen["text_size"] = display.state.textSize;
+  screen["icon_id"] = display.state.iconId;
+  screen["icon_text"] = display.state.iconText;
+  screen["progress"] = display.state.progressPercent;
+  screen["progress_label"] = display.state.progressLabel;
+  xSemaphoreGive(display.mutex);
+
+  // Display text can contain four full lines; leave enough room for valid JSON.
+  char payload[1536];
+  const size_t length = serializeJson(doc, payload, sizeof(payload));
+  if (length > 0 && length < sizeof(payload)) {
+    wsCmd.sendTXT((uint8_t*)payload, length);
+  }
 }
 
 
@@ -834,46 +970,36 @@ void usScan360() {
     
     // Ruota fino all'angolo target
     float currentYaw = imuYawDeg;
-    float angleDiff = targetAngle - currentYaw;
-    // Normalizza differenza a -180..+180
-    while (angleDiff > 180.0f) angleDiff -= 360.0f;
-    while (angleDiff < -180.0f) angleDiff += 360.0f;
+    // float angleDiff = targetAngle - currentYaw;
+    // // Normalizza differenza a -180..+180
+    // while (angleDiff > 180.0f) angleDiff -= 360.0f;
+    // while (angleDiff < -180.0f) angleDiff += 360.0f;
     
-    if (step > 0) {  // Il primo step è la posizione corrente
-      // Ruota nella direzione giusta
-      if (angleDiff > 0) {
-        motorTurnRight(100);
-      } else {
-        motorTurnLeft(100);
-      }
-      
-      // Attendi di raggiungere l'angolo (con timeout)
+    if (step > 0) {
+      // Direzione FISSA: ruotiamo SEMPRE a destra (senso orario).
+      // La scansione procede di US_SCAN_STEP_DEG in senso crescente,
+      // quindi non serve mai invertire: niente oscillazioni.
+      float yawAtStepStart = imuYawDeg;
+      motorTurnRight(190);  
+
+      // Attendi di aver percorso US_SCAN_STEP_DEG gradi (con timeout)
       uint32_t rotStart = millis();
-      while (millis() - rotStart < 2000) {  // max 2s per step
-        currentYaw = imuYawDeg;
-        float remaining = targetAngle - currentYaw;
-        while (remaining > 180.0f) remaining -= 360.0f;
-        while (remaining < -180.0f) remaining += 360.0f;
-        
-        if (fabsf(remaining) < 3.0f) {  // ±3° di tolleranza
-          break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
+      while (millis() - rotStart < 2000) {   // max 2s per step
+          // Quanto abbiamo ruotato dall'inizio dello step (sempre verso destra)
+          float travelled = imuYawDeg - yawAtStepStart;
+          // Gestione del wrap: girando a destra lo yaw cresce; se "scende"
+          // significa che ha attraversato il punto 360°→0°
+          while (travelled < 0.0f) travelled += 360.0f;
+          while (travelled >= 360.0f) travelled -= 360.0f;
+
+          // Uscita quando ha percorso lo step 
+          if (travelled >= (US_SCAN_STEP_DEG)) {
+              break;
+          }
+          vTaskDelay(pdMS_TO_TICKS(10));
       }
-      
       motorStop();
-      vTaskDelay(pdMS_TO_TICKS(US_SCAN_SETTLE_MS));  // Attendi stabilizzazione
-
-      // Ripristina follow-me se era attivo
-    if (wasFollowing) {
-        xSemaphoreTake(usMutex, portMAX_DELAY);
-        usState.followActive = true;
-        usState.mode = US_MODE_FOLLOW;
-        xSemaphoreGive(usMutex);
-    }
-
-
-
+      vTaskDelay(pdMS_TO_TICKS(US_SCAN_SETTLE_MS));
     }
     
     // Leggi distanza (mediana per robustezza)
@@ -905,30 +1031,43 @@ void usScan360() {
   }
   
   // Scansione completata — torna alla posizione iniziale (opzionale)
-  float returnDiff = startYaw - imuYawDeg;
-  while (returnDiff > 180.0f) returnDiff -= 360.0f;
-  while (returnDiff < -180.0f) returnDiff += 360.0f;
+  // float returnDiff = startYaw - imuYawDeg;
+  // while (returnDiff > 180.0f) returnDiff -= 360.0f;
+  // while (returnDiff < -180.0f) returnDiff += 360.0f;
   
-  if (fabsf(returnDiff) > 5.0f) {
-    if (returnDiff > 0) motorTurnRight(100);
-    else motorTurnLeft(100);
+  // if (fabsf(returnDiff) > 5.0f) {
+  //   if (returnDiff > 0) motorTurnRight(150);
+  //   else motorTurnLeft(150);
     
-    uint32_t retStart = millis();
-    while (millis() - retStart < 3000) {
-      float rem = startYaw - imuYawDeg;
-      while (rem > 180.0f) rem -= 360.0f;
-      while (rem < -180.0f) rem += 360.0f;
-      if (fabsf(rem) < 3.0f) break;
-      vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    motorStop();
-  }
+  //   uint32_t retStart = millis();
+  //   while (millis() - retStart < 3000) {
+  //     float rem = startYaw - imuYawDeg;
+  //     while (rem > 180.0f) rem -= 360.0f;
+  //     while (rem < -180.0f) rem += 360.0f;
+  //     if (fabsf(rem) < 3.0f) break;
+  //     vTaskDelay(pdMS_TO_TICKS(10));
+  //   }
+  //   motorStop();
+  // }
+
+
   
   // Marca come completata
   xSemaphoreTake(usMutex, portMAX_DELAY);
   usState.scanInProgress = false;
   usState.scanComplete = true;
   xSemaphoreGive(usMutex);
+
+
+ // Ripristina follow-me se era attivo
+  if (wasFollowing) {
+      xSemaphoreTake(usMutex, portMAX_DELAY);
+      usState.followActive = true;
+      usState.mode = US_MODE_FOLLOW;
+      xSemaphoreGive(usMutex);
+  }
+
+
   
   // Invia dati completi al server
   if (wsCmdConnected) {
@@ -2041,6 +2180,7 @@ void taskStatusLed(void* param) {
 
 void motorSetLeft(int16_t speed) {
   speed = constrain(speed, -255, 255);
+  motorSpeedLeft = speed;
   if (speed > 0) {
     ledcWrite(MOT_L_IN1, (uint8_t)speed);
     ledcWrite(MOT_L_IN2, 0);
@@ -2056,6 +2196,7 @@ void motorSetLeft(int16_t speed) {
 
 void motorSetRight(int16_t speed) {
   speed = constrain(speed, -255, 255);
+  motorSpeedRight = speed;
   if (speed > 0) {
     ledcWrite(MOT_R_IN1, (uint8_t)speed);
     ledcWrite(MOT_R_IN2, 0);
@@ -2264,12 +2405,13 @@ void setupSensors() {
     Serial.println("[SENS] ERRORE: MPU6500 non trovato!");
   } else {
     Serial.println("[SENS] MPU6500 pronto. Calibrazione...");
-    delay(1000); // Attendi che il robot sia fermo
-    mpu.autoOffsets();
     
     // Configura range per migliore sensibilità ai tap
     mpu.setAccRange(MPU6500_ACC_RANGE_4G);   // ±4g: buon compromesso
     mpu.setGyrRange(MPU6500_GYRO_RANGE_500); // ±500°/s
+
+    delay(1000); // Attendi che il robot sia fermo
+    mpu.autoOffsets();
     
     Serial.println("[SENS] MPU6500 calibrato e configurato.");
   }
@@ -2332,8 +2474,9 @@ void taskSensors(void* param) {
       // dt = SENSOR_READ_INTERVAL_MS / 1000.0
       float dt = SENSOR_READ_INTERVAL_MS / 1000.0f;
       // Dead-zone: ignora rotazioni sotto 1°/s (drift tipico)
-      #define GYRO_DEADZONE 1.0f
+      #define GYRO_DEADZONE 0.3f
       float gz_filtered = (fabsf(gz) > GYRO_DEADZONE) ? gz : 0.0f;
+      imuYawDeg += gz_filtered * dt;
       // Normalizza a 0-360
       while (imuYawDeg >= 360.0f) imuYawDeg -= 360.0f;
       while (imuYawDeg < 0.0f) imuYawDeg += 360.0f;
@@ -2533,6 +2676,9 @@ void taskSensors(void* param) {
           sensorState.freefallDetected ? "true" : "false");
 
         wsCmd.sendTXT(payload);
+
+        // Snapshot periodico per mantenere allineato il gemello digitale.
+        sendRobotTwinState();
 
         // Reset flag tap dopo il report (evento one-shot)
         xSemaphoreTake(sensorMutex, portMAX_DELAY);

@@ -123,6 +123,9 @@ class RobotState:
         self.display_mode = "eyes"         
         self.last_sensor_data: dict = {}   # ultimo report sensori
         self.last_sensor_broadcast: float = 0  # timestamp ultimo broadcast sensori
+        self.last_sensor_received_at: Optional[float] = None
+        self.twin_state: dict = {}
+        self.twin_state_updated_at: Optional[float] = None
         # ── Ultrasuoni ──
         self.us_distance: float = -1.0          # ultima distanza filtrata (cm)
         self.us_raw_distance: float = -1.0      # distanza grezza
@@ -904,8 +907,8 @@ async def execute_command(cmd_obj: dict):
     payload = json.dumps({"cmd": cmd, "params": params})
     log.info("[CMD] → ESP32: %s", payload)
 
-    await safe_send_cmd(payload)
-    robot.log_event("command_sent", {"cmd": cmd, "params": params})
+    sent = await safe_send_cmd(payload)
+    robot.log_event("command_sent", {"cmd": cmd, "params": params, "sent": sent})
     
     
     
@@ -1167,12 +1170,13 @@ async def ws_audio(ws: WebSocket):
     except Exception as e:
         log.error("[WS Audio] Errore inatteso: %s", repr(e))
     finally:
-        # Pulizia garantita
-        robot.audio_ws = None
-        async with robot.audio_lock:
-            robot.audio_buffer = []
-        robot.is_recording = False
-        robot.log_event("esp32_audio_disconnected", {})
+        # Un socket vecchio non deve cancellare lo stato della connessione nuova.
+        if robot.audio_ws is ws:
+            robot.audio_ws = None
+            async with robot.audio_lock:
+                robot.audio_buffer = []
+            robot.is_recording = False
+            robot.log_event("esp32_audio_disconnected", {})
 
 
 # ─── WEBSOCKET: COMANDI (Server ↔ ESP32) ─────────────────────────────────────
@@ -1206,6 +1210,30 @@ async def ws_cmd(ws: WebSocket):
                     ack_type = data["ack"]
                     log.info("[WS Cmd] ACK: %s", data)
                     robot.log_event("esp32_ack", data)
+
+                    # Gli ACK aggiornano subito i LED; il successivo snapshot
+                    # firmware riallinea l'intero stato.
+                    if ack_type == "set_led" or ack_type == "set_led_off":
+                        current_leds = robot.twin_state.get("leds") or [
+                            {"r": 0, "g": 0, "b": 0} for _ in range(4)
+                        ]
+                        current_leds = [dict(led) for led in current_leds[:4]]
+                        while len(current_leds) < 4:
+                            current_leds.append({"r": 0, "g": 0, "b": 0})
+                        if ack_type == "set_led_off":
+                            current_leds = [{"r": 0, "g": 0, "b": 0} for _ in range(4)]
+                        else:
+                            color = {key: int(data.get(key, 0)) for key in ("r", "g", "b")}
+                            index = data.get("led")
+                            if isinstance(index, int) and 0 <= index < 4:
+                                current_leds[index] = color
+                            else:
+                                current_leds = [dict(color) for _ in range(4)]
+                        robot.twin_state["leds"] = current_leds
+                        robot.twin_state_updated_at = time.time()
+                        if all(led == current_leds[0] for led in current_leds):
+                            robot.led_color = dict(current_leds[0])
+                        robot.log_event("led_state", {"leds": current_leds})
                     
                     # ── ACK ultrasuoni che richiedono risposta vocale ──
                     if ack_type == "us_get_distance":
@@ -1229,7 +1257,24 @@ async def ws_cmd(ws: WebSocket):
                             await synthesize_and_send(response_text, "neutral")
                             await set_robot_state("idle")
                     
-                 # Eventi bumper
+                elif data.get("event") == "robot_state":
+                    snapshot = {key: value for key, value in data.items() if key != "event"}
+                    snapshot["updated_at"] = datetime.now().isoformat()
+                    robot.twin_state = snapshot
+                    robot.twin_state_updated_at = time.time()
+                    state = snapshot.get("state")
+                    if state and state != robot.current_state:
+                        robot.current_state = state
+                        robot.log_event("state_change", {"state": state})
+                    display = snapshot.get("display") or {}
+                    robot.display_mode = display.get("mode", robot.display_mode)
+                    robot.current_emotion = display.get("expression", robot.current_emotion)
+                    leds = snapshot.get("leds") or []
+                    if len(leds) == 4 and all(led == leds[0] for led in leds):
+                        robot.led_color = dict(leds[0])
+                    robot.log_event("robot_state", snapshot)
+
+                # Eventi bumper
                 elif data.get("event") == "bumper_hit":
                     side = data.get("side", "unknown")
                     log.warning("[BUMPER] Collisione lato: %s", side)
@@ -1263,6 +1308,7 @@ async def ws_cmd(ws: WebSocket):
                 elif data.get("event") == "sensor_data":
                     # Dati periodici — broadcast alla dashboard, no reazione LLM
                     robot.last_sensor_data = data  # salva per consultazione
+                    robot.last_sensor_received_at = time.time()
                     now = time.time()
                     if now - robot.last_sensor_broadcast >= 0.5:
                         robot.last_sensor_broadcast = now
@@ -1273,6 +1319,7 @@ async def ws_cmd(ws: WebSocket):
                             "gyro": data.get("gyro"),
                             "tilt": data.get("tilt"),
                             "state": data.get("state"),
+                            "yaw": data.get("yaw"),
                         })
 
                 elif data.get("event") == "tap_detected":
@@ -1430,8 +1477,9 @@ async def ws_cmd(ws: WebSocket):
     except Exception as e:
         log.error("[WS Cmd] Errore inatteso: %s", repr(e))
     finally:
-        robot.cmd_ws = None
-        robot.log_event("esp32_cmd_disconnected", {})
+        if robot.cmd_ws is ws:
+            robot.cmd_ws = None
+            robot.log_event("esp32_cmd_disconnected", {})
 
 
 # ─── WEBSOCKET: DASHBOARD ────────────────────────────────────────────────────
@@ -1447,6 +1495,16 @@ async def ws_dashboard(ws: WebSocket):
             "type": "init",
             "state": robot.current_state,
             "led_color": robot.led_color,
+            "robot_state": robot.twin_state,
+            "robot_state_updated_at": (
+                datetime.fromtimestamp(robot.twin_state_updated_at).isoformat()
+                if robot.twin_state_updated_at else None
+            ),
+            "sensor_data": robot.last_sensor_data,
+            "sensor_data_updated_at": (
+                datetime.fromtimestamp(robot.last_sensor_received_at).isoformat()
+                if robot.last_sensor_received_at else None
+            ),
             "esp32_audio": robot.audio_ws is not None,
             "esp32_cmd":   robot.cmd_ws is not None,
              "ultrasonic": {
@@ -1542,6 +1600,11 @@ async def status():
     return {
         "state":         robot.current_state,
         "led_color":     robot.led_color,
+        "robot_state":   robot.twin_state,
+        "robot_state_updated_at": (
+            datetime.fromtimestamp(robot.twin_state_updated_at).isoformat()
+            if robot.twin_state_updated_at else None
+        ),
         "emotion":       robot.current_emotion,
         "display_mode":  robot.display_mode,
         "esp32_audio":   robot.audio_ws is not None,
