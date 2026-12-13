@@ -683,6 +683,26 @@ async def safe_run_pipeline_from_text(text: str):
         await set_robot_state("idle")
 
 
+async def notify_timer_finished(seconds: int):
+    """Annuncia la scadenza del timer quando il robot è disponibile."""
+    robot.log_event("timer_finished", {"seconds": seconds})
+    if not robot.cmd_ws:
+        log.warning("[Timer] Scaduto dopo %d secondi, ma ESP32 non connesso", seconds)
+        return
+
+    # Evita di interrompere una risposta o una procedura già in corso.
+    while robot.current_state != "idle" and robot.cmd_ws:
+        await asyncio.sleep(0.25)
+    if not robot.cmd_ws:
+        return
+
+    await set_robot_state("speaking")
+    try:
+        await synthesize_and_send(f"È scaduto il timer di {seconds} secondi.", "neutral")
+    finally:
+        await set_robot_state("idle")
+
+
 # ─── CLASSIFICAZIONE COMANDI ─────────────────────────────────────────────────
 
 COMMAND_CATEGORIES = {
@@ -762,6 +782,9 @@ async def execute_command(cmd_obj: dict):
         
         # Estrai parametri della skill (rimuovendo "skill" dal dict)
         skill_params = {k: v for k, v in params.items() if k != "skill"}
+
+        if skill_name == "set_timer":
+            skill_params["on_complete"] = notify_timer_finished
         
         if skill_name == "get_sensor_data":
             skill_params["sensor_data"] = robot.last_sensor_data

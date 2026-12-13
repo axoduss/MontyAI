@@ -49,6 +49,33 @@ class WeatherSkill(BaseSkill):
     ) -> Dict[str, Any]:
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
+                if location and location.strip():
+                    geocoding_response = await client.get(
+                        "https://geocoding-api.open-meteo.com/v1/search",
+                        params={
+                            "name": location.strip(),
+                            "count": 1,
+                            "language": "it",
+                            "format": "json",
+                        },
+                    )
+                    geocoding_response.raise_for_status()
+                    results = geocoding_response.json().get("results") or []
+                    if not results:
+                        return {
+                            "success": False,
+                            "error": f"Località '{location.strip()}' non trovata",
+                        }
+
+                    place = results[0]
+                    lat = float(place["latitude"])
+                    lon = float(place["longitude"])
+                    location_label = place.get("name", location.strip())
+                    if place.get("country"):
+                        location_label += f", {place['country']}"
+                else:
+                    location_label = f"Lat:{lat}, Lon:{lon}"
+
                 response = await client.get(
                     "https://api.open-meteo.com/v1/forecast",
                     params={
@@ -72,7 +99,7 @@ class WeatherSkill(BaseSkill):
                             current.get("weathercode", 0),
                             "Condizioni sconosciute"
                         ),
-                        "location": location or f"Lat:{lat}, Lon:{lon}"
+                        "location": location_label
                     }
                 }
         except Exception as e:
