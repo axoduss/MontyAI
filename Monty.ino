@@ -306,6 +306,110 @@ typedef struct {
 QueueHandle_t cmdQueue;
 TaskHandle_t taskCmdHandle = NULL;
 
+// Tutti gli invii sul WebSocket dei comandi passano dal loop principale,
+// lo stesso contesto che chiama wsCmd.loop(). Le notifiche di controllo
+// hanno una coda separata dai report sostituibili (sensori e punti scansione).
+#define CMD_OUT_PRIORITY_QUEUE_SIZE   16
+#define CMD_OUT_TELEMETRY_QUEUE_SIZE   8
+#define CMD_OUT_MAX_LEN             1536
+#define CMD_OUT_SENDS_PER_LOOP         8
+#define CMD_OUT_POOL_SIZE (CMD_OUT_PRIORITY_QUEUE_SIZE + CMD_OUT_TELEMETRY_QUEUE_SIZE)
+
+typedef struct {
+  size_t length;
+  char payload[CMD_OUT_MAX_LEN + 1];
+} CmdOutMessage;
+
+QueueHandle_t cmdOutPriorityQueue = NULL;
+QueueHandle_t cmdOutTelemetryQueue = NULL;
+QueueHandle_t cmdOutFreeQueue = NULL;
+static CmdOutMessage cmdOutMessagePool[CMD_OUT_POOL_SIZE];
+
+static bool enqueueCmdMessageTo(const char* payload, size_t length,
+                                QueueHandle_t queue, bool reportFailure) {
+  if (!payload || length == 0 || length > CMD_OUT_MAX_LEN || queue == NULL) {
+    if (reportFailure) {
+      Serial.println("[WS Cmd] Messaggio non accodato: payload o coda non validi.");
+    }
+    return false;
+  }
+
+  CmdOutMessage* message = NULL;
+  if (cmdOutFreeQueue == NULL ||
+      xQueueReceive(cmdOutFreeQueue, &message, 0) != pdTRUE || !message) {
+    if (reportFailure) {
+      Serial.println("[WS Cmd] Pool invii pieno: messaggio di controllo perso.");
+    }
+    return false;
+  }
+
+  message->length = length;
+  memcpy(message->payload, payload, length);
+  message->payload[length] = '\0';
+
+  if (xQueueSend(queue, &message, 0) != pdTRUE) {
+    xQueueSend(cmdOutFreeQueue, &message, 0);
+    if (reportFailure) {
+      Serial.println("[WS Cmd] Coda di controllo piena: messaggio perso.");
+    }
+    return false;
+  }
+  return true;
+}
+
+static bool enqueueCmdMessage(const char* payload) {
+  if (!payload) return false;
+  const size_t length = strnlen(payload, CMD_OUT_MAX_LEN + 1);
+  if (length == 0 || length > CMD_OUT_MAX_LEN) {
+    Serial.println("[WS Cmd] Messaggio di controllo troppo lungo o vuoto.");
+    return false;
+  }
+  return enqueueCmdMessageTo(payload, length, cmdOutPriorityQueue, true);
+}
+
+static bool enqueueCmdTelemetry(const char* payload, size_t length = 0) {
+  if (!payload) return false;
+  if (length == 0) {
+    length = strnlen(payload, CMD_OUT_MAX_LEN + 1);
+  }
+  if (length == 0 || length > CMD_OUT_MAX_LEN) return false;
+  // La telemetria è sacrificabile: se il robot sta inviando più velocemente
+  // di quanto la rete riesca a smaltire, scartiamo il report nuovo senza
+  // bloccare il task che lo ha prodotto.
+  return enqueueCmdMessageTo(payload, length, cmdOutTelemetryQueue, false);
+}
+
+static bool sendOneCmdMessage(QueueHandle_t queue) {
+  CmdOutMessage* message = NULL;
+  if (queue == NULL || xQueueReceive(queue, &message, 0) != pdTRUE) {
+    return false;
+  }
+  if (message) {
+    if (wsCmdConnected) {
+      wsCmd.sendTXT((uint8_t*)message->payload, message->length);
+    }
+    xQueueSend(cmdOutFreeQueue, &message, 0);
+  }
+  return true;
+}
+
+static void drainCmdOutQueues() {
+  if (!wsCmdConnected) {
+    while (sendOneCmdMessage(cmdOutPriorityQueue)) {}
+    while (sendOneCmdMessage(cmdOutTelemetryQueue)) {}
+    return;
+  }
+
+  // Priorità a ACK e notifiche di controllo; limita il lavoro per iterazione
+  // così wsAudio.loop(), OTA e watchdog del loop continuano a essere serviti.
+  for (uint8_t sent = 0; sent < CMD_OUT_SENDS_PER_LOOP; ++sent) {
+    if (!sendOneCmdMessage(cmdOutPriorityQueue) &&
+        !sendOneCmdMessage(cmdOutTelemetryQueue)) {
+      break;
+    }
+  }
+}
+
 
 
 // ─── STATO MOTORI ────────────────────────────────────────────────────────────
@@ -405,8 +509,6 @@ void setup() {
   
   setupWiFi();
   setupOTA();
-  setupWebSockets();
-  
 
    // Display OLED
   if (!display.begin()) {
@@ -422,6 +524,22 @@ void setup() {
   
   // Coda per gestione comandi multipli
   cmdQueue      = xQueueCreate(CMD_QUEUE_SIZE, sizeof(CmdMsg));
+
+  // Code e pool preallocato per serializzare gli invii wsCmd dal loop.
+  cmdOutPriorityQueue = xQueueCreate(CMD_OUT_PRIORITY_QUEUE_SIZE, sizeof(CmdOutMessage*));
+  cmdOutTelemetryQueue = xQueueCreate(CMD_OUT_TELEMETRY_QUEUE_SIZE, sizeof(CmdOutMessage*));
+  cmdOutFreeQueue = xQueueCreate(CMD_OUT_POOL_SIZE, sizeof(CmdOutMessage*));
+  if (!cmdOutPriorityQueue || !cmdOutTelemetryQueue || !cmdOutFreeQueue) {
+    Serial.println("[SETUP] ERRORE: impossibile creare le code WebSocket cmd.");
+  } else {
+    for (size_t i = 0; i < CMD_OUT_POOL_SIZE; ++i) {
+      CmdOutMessage* message = &cmdOutMessagePool[i];
+      xQueueSend(cmdOutFreeQueue, &message, 0);
+    }
+  }
+
+  // Avvia i WebSocket dopo aver creato le code usate dai rispettivi task.
+  setupWebSockets();
 
   // Task FreeRTOS
   xTaskCreatePinnedToCore(taskMic,       "MicTask",    8192, NULL, 5, &taskMicHandle,     1);
@@ -462,6 +580,8 @@ void loop() {
       wsAudio.sendTXT(tom.text);
     }
   }
+
+  drainCmdOutQueues();
 
   delay(1);
 }
@@ -696,7 +816,7 @@ void sendRobotTwinState() {
   static char payload[1536];
   const size_t length = serializeJson(doc, payload, sizeof(payload));
   if (length > 0 && length < sizeof(payload)) {
-    wsCmd.sendTXT((uint8_t*)payload, length);
+    enqueueCmdTelemetry(payload, length);
   }
 }
 
@@ -843,7 +963,7 @@ void usAnticollisionCheck(float distCm) {
       char payload[128];
       snprintf(payload, sizeof(payload),
         "{\"event\":\"us_anticollision\",\"distance_cm\":%.1f}", distCm);
-      wsCmd.sendTXT(payload);
+      enqueueCmdMessage(payload);
     }
     
     xSemaphoreTake(usMutex, portMAX_DELAY);
@@ -880,7 +1000,7 @@ void usFollowMeLogic(float distCm) {
       motorStop();
       Serial.println("[US-FOLLOW] Target perso, stop.");
       if (wsCmdConnected) {
-        wsCmd.sendTXT("{\"event\":\"follow_target_lost\"}");
+        enqueueCmdMessage("{\"event\":\"follow_target_lost\"}");
       }
     }
     return;
@@ -925,7 +1045,7 @@ void usScan360() {
       Serial.println("[US-SCAN] Motori in uso, fermo prima della scansione.");
       motorStop();
       if (wsCmdConnected) {
-          wsCmd.sendTXT("{\"event\":\"motor_preempted\",\"reason\":\"scan_360\"}");
+          enqueueCmdMessage("{\"event\":\"motor_preempted\",\"reason\":\"scan_360\"}");
       }
       vTaskDelay(pdMS_TO_TICKS(200)); // Attendi stabilizzazione
   }
@@ -953,7 +1073,7 @@ void usScan360() {
   
   // Notifica server
   if (wsCmdConnected) {
-    wsCmd.sendTXT("{\"event\":\"scan_started\"}");
+    enqueueCmdMessage("{\"event\":\"scan_started\"}");
   }
   
   // Feedback display
@@ -1020,7 +1140,7 @@ void usScan360() {
       snprintf(payload, sizeof(payload),
         "{\"event\":\"scan_point\",\"step\":%d,\"angle\":%.1f,\"distance\":%.1f}",
         step, actualAngle, dist);
-      wsCmd.sendTXT(payload);
+      enqueueCmdTelemetry(payload);
     }
     
     // Aggiorna progress sul display
@@ -1090,7 +1210,7 @@ void usScan360() {
     }
     strcat(fullPayload, "]}");
     
-    wsCmd.sendTXT(fullPayload);
+    enqueueCmdMessage(fullPayload);
   }
   
   // Torna agli occhi
@@ -1212,7 +1332,7 @@ void taskUltrasonic(void* param) {
             (mode == US_MODE_FOLLOW ? "follow" : "scan"),
           scanning ? "true" : "false");
         
-        wsCmd.sendTXT(payload);
+        enqueueCmdTelemetry(payload);
       }
     }
     
@@ -1256,7 +1376,7 @@ void wsCmdEvent(WStype_t type, uint8_t* payload, size_t length) {
     case WStype_CONNECTED:
       wsCmdConnected = true;
       Serial.println("[WS Cmd] Connesso.");
-      wsCmd.sendTXT("{\"type\":\"hello\",\"device\":\"robot-esp32s3\",\"version\":\"1.0\"}");
+      enqueueCmdMessage("{\"type\":\"hello\",\"device\":\"robot-esp32s3\",\"version\":\"1.0\"}");
       break;
 
     case WStype_DISCONNECTED:
@@ -1401,7 +1521,7 @@ void handleCommand(const char* json) {
         snprintf(ack, sizeof(ack),
             "{\"ack\":\"set_led\",\"r\":%d,\"g\":%d,\"b\":%d}", r, g, b);
     }
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
   // ── set_led_off ───────────────────────────────────────────────────────────
@@ -1409,7 +1529,7 @@ void handleCommand(const char* json) {
     strip.clear();
     strip.show();
     userLedOverride = false;
-    wsCmd.sendTXT("{\"ack\":\"set_led_off\"}");
+    enqueueCmdMessage("{\"ack\":\"set_led_off\"}");
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -1428,7 +1548,7 @@ void handleCommand(const char* json) {
       char ack[80];
       snprintf(ack, sizeof(ack),
         "{\"ack\":\"display_expression\",\"expression\":\"%s\"}", expStr);
-      wsCmd.sendTXT(ack);
+      enqueueCmdMessage(ack);
     }
   }
 
@@ -1444,7 +1564,7 @@ void handleCommand(const char* json) {
       else if (strcmp(dirStr, "down") == 0)  dir = LOOK_DOWN;
       
       display.setLookDirection(dir);
-      wsCmd.sendTXT("{\"ack\":\"display_look\"}");
+      enqueueCmdMessage("{\"ack\":\"display_look\"}");
     }
   }
 
@@ -1459,7 +1579,7 @@ void handleCommand(const char* json) {
     uint32_t dur = doc["params"]["duration_ms"] | 5000;
     
     display.showText(l1, l2, l3, l4, size, dur);
-    wsCmd.sendTXT("{\"ack\":\"display_text\"}");
+    enqueueCmdMessage("{\"ack\":\"display_text\"}");
   }
 
   // ── display_progress ──────────────────────────────────────────────────────
@@ -1470,7 +1590,7 @@ void handleCommand(const char* json) {
     uint32_t dur = doc["params"]["duration_ms"] | 0;
     
     display.showProgress(pct, label, dur);
-    wsCmd.sendTXT("{\"ack\":\"display_progress\"}");
+    enqueueCmdMessage("{\"ack\":\"display_progress\"}");
   }
 
   // ── display_icon ──────────────────────────────────────────────────────────
@@ -1487,7 +1607,7 @@ void handleCommand(const char* json) {
     display.state.customModeUntilMs = (dur > 0) ? millis() + dur : 0;
     xSemaphoreGive(display.mutex);
     
-    wsCmd.sendTXT("{\"ack\":\"display_icon\"}");
+    enqueueCmdMessage("{\"ack\":\"display_icon\"}");
   }
 
   // ── display_split ─────────────────────────────────────────────────────────
@@ -1506,14 +1626,14 @@ void handleCommand(const char* json) {
     display.state.customModeUntilMs = (dur > 0) ? millis() + dur : 0;
     xSemaphoreGive(display.mutex);
     
-    wsCmd.sendTXT("{\"ack\":\"display_split\"}");
+    enqueueCmdMessage("{\"ack\":\"display_split\"}");
   }
 
   // ── display_eyes ──────────────────────────────────────────────────────────
   // {"cmd":"display_eyes"} — forza ritorno a modalità occhi
   else if (strcmp(cmd, "display_eyes") == 0) {
     display.showEyes();
-    wsCmd.sendTXT("{\"ack\":\"display_eyes\"}");
+    enqueueCmdMessage("{\"ack\":\"display_eyes\"}");
   }
 
 
@@ -1533,7 +1653,7 @@ void handleCommand(const char* json) {
     char ack[80];
     snprintf(ack, sizeof(ack),
       "{\"ack\":\"move_forward\",\"speed\":%d,\"duration_ms\":%lu}", speed, duration);
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
   // ── move_backward ─────────────────────────────────────────────────────────
@@ -1546,7 +1666,7 @@ void handleCommand(const char* json) {
     char ack[80];
     snprintf(ack, sizeof(ack),
       "{\"ack\":\"move_backward\",\"speed\":%d,\"duration_ms\":%lu}", speed, duration);
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
   // ── turn_left ─────────────────────────────────────────────────────────────
@@ -1559,7 +1679,7 @@ void handleCommand(const char* json) {
     char ack[80];
     snprintf(ack, sizeof(ack),
       "{\"ack\":\"turn_left\",\"speed\":%d,\"duration_ms\":%lu}", speed, duration);
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
   // ── turn_right ────────────────────────────────────────────────────────────
@@ -1572,13 +1692,13 @@ void handleCommand(const char* json) {
     char ack[80];
     snprintf(ack, sizeof(ack),
       "{\"ack\":\"turn_right\",\"speed\":%d,\"duration_ms\":%lu}", speed, duration);
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
   // ── stop ──────────────────────────────────────────────────────────────────
   else if (strcmp(cmd, "stop") == 0) {
     motorStop();
-    wsCmd.sendTXT("{\"ack\":\"stop\"}");
+    enqueueCmdMessage("{\"ack\":\"stop\"}");
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -1665,7 +1785,7 @@ void handleCommand(const char* json) {
 
   // ── ping ──────────────────────────────────────────────────────────────────
   else if (strcmp(cmd, "ping") == 0) {
-    wsCmd.sendTXT("{\"ack\":\"pong\"}");
+    enqueueCmdMessage("{\"ack\":\"pong\"}");
   }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1685,7 +1805,7 @@ void handleCommand(const char* json) {
     snprintf(ack, sizeof(ack),
       "{\"ack\":\"us_get_distance\",\"distance_cm\":%.1f,\"raw_cm\":%.1f,\"obstacle\":%s}",
       dist, raw, obstacle ? "true" : "false");
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
   // ── us_set_mode ───────────────────────────────────────────────────────────
@@ -1709,7 +1829,7 @@ void handleCommand(const char* json) {
       
       char ack[80];
       snprintf(ack, sizeof(ack), "{\"ack\":\"us_set_mode\",\"mode\":\"%s\"}", modeStr);
-      wsCmd.sendTXT(ack);
+      enqueueCmdMessage(ack);
     }
   }
 
@@ -1718,7 +1838,7 @@ void handleCommand(const char* json) {
   else if (strcmp(cmd, "us_set_thresholds") == 0) {
     // Per ora usiamo le costanti, ma potremmo renderle variabili
     // Questo comando è un placeholder per futura configurabilità
-    wsCmd.sendTXT("{\"ack\":\"us_set_thresholds\",\"note\":\"using compile-time defaults\"}");
+    enqueueCmdMessage("{\"ack\":\"us_set_thresholds\",\"note\":\"using compile-time defaults\"}");
   }
 
   // ── us_scan ───────────────────────────────────────────────────────────────
@@ -1727,7 +1847,7 @@ void handleCommand(const char* json) {
     xSemaphoreTake(usMutex, portMAX_DELAY);
     usState.scanRequested = true;
     xSemaphoreGive(usMutex);
-    wsCmd.sendTXT("{\"ack\":\"us_scan\",\"status\":\"started\"}");
+    enqueueCmdMessage("{\"ack\":\"us_scan\",\"status\":\"started\"}");
   }
 
   // ── us_follow_config ──────────────────────────────────────────────────────
@@ -1742,7 +1862,7 @@ void handleCommand(const char* json) {
     
     char ack[80];
     snprintf(ack, sizeof(ack), "{\"ack\":\"us_follow_config\",\"speed\":%d}", speed);
-    wsCmd.sendTXT(ack);
+    enqueueCmdMessage(ack);
   }
 
     // ── us_get_scan_data ──────────────────────────────────────────────────────
@@ -1754,7 +1874,7 @@ void handleCommand(const char* json) {
     xSemaphoreGive(usMutex);
     
     if (!hasData || points == 0) {
-      wsCmd.sendTXT("{\"ack\":\"us_get_scan_data\",\"available\":false}");
+      enqueueCmdMessage("{\"ack\":\"us_get_scan_data\",\"available\":false}");
     } else {
       // Invia i dati (stessa logica di scan_complete)
       char fullPayload[1400];
@@ -1772,7 +1892,7 @@ void handleCommand(const char* json) {
       xSemaphoreGive(usMutex);
       
       strcat(fullPayload, "]}");
-      wsCmd.sendTXT(fullPayload);
+      enqueueCmdMessage(fullPayload);
     }
   }
 
@@ -1784,14 +1904,14 @@ void handleCommand(const char* json) {
     usState.followActive = false;
     xSemaphoreGive(usMutex);
     motorStop();
-    wsCmd.sendTXT("{\"ack\":\"us_stop_follow\"}");
+    enqueueCmdMessage("{\"ack\":\"us_stop_follow\"}");
   }
 
   // ── us_calibrate_yaw ──────────────────────────────────────────────────────
   // {"cmd":"us_calibrate_yaw"} — resetta lo yaw a 0 (posizione corrente = nord)
   else if (strcmp(cmd, "us_calibrate_yaw") == 0) {
     imuYawDeg = 0.0f;
-    wsCmd.sendTXT("{\"ack\":\"us_calibrate_yaw\",\"yaw\":0}");
+    enqueueCmdMessage("{\"ack\":\"us_calibrate_yaw\",\"yaw\":0}");
     Serial.println("[US] Yaw resettato a 0°.");
   }
 
@@ -2232,7 +2352,7 @@ void motorForward(uint8_t speed) {
       char payload[128];
       snprintf(payload, sizeof(payload),
         "{\"event\":\"move_blocked\",\"reason\":\"obstacle\",\"distance_cm\":%.1f}", dist);
-      wsCmd.sendTXT(payload);
+      enqueueCmdMessage(payload);
     }
     return;  // Non muovere!
   }
@@ -2288,7 +2408,7 @@ void taskMotorWatchdog(void* param) {
 
         // Notifica server
         if (wsCmdConnected) {
-          wsCmd.sendTXT("{\"event\":\"motor_timeout\"}");
+          enqueueCmdMessage("{\"event\":\"motor_timeout\"}");
         }
       }
 
@@ -2344,7 +2464,7 @@ void taskBumperMonitor(void* param) {
 
       // Notifica server
       if (wsCmdConnected) {
-        wsCmd.sendTXT("{\"event\":\"bumper_hit\",\"side\":\"left\"}");
+        enqueueCmdMessage("{\"event\":\"bumper_hit\",\"side\":\"left\"}");
       }
     }
 
@@ -2370,7 +2490,7 @@ void taskBumperMonitor(void* param) {
 
       // Notifica server
       if (wsCmdConnected) {
-        wsCmd.sendTXT("{\"event\":\"bumper_hit\",\"side\":\"right\"}");
+        enqueueCmdMessage("{\"event\":\"bumper_hit\",\"side\":\"right\"}");
       }
     }
 
@@ -2530,7 +2650,7 @@ void taskSensors(void* param) {
           snprintf(payload, sizeof(payload),
             "{\"event\":\"tap_detected\",\"intensity\":%.2f,\"accel\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}}",
             accelMag, ax, ay, az);
-          wsCmd.sendTXT(payload);
+          enqueueCmdMessage(payload);
         }
 
         // Feedback visivo immediato
@@ -2562,7 +2682,7 @@ void taskSensors(void* param) {
           snprintf(payload, sizeof(payload),
             "{\"event\":\"tilt_alert\",\"angle_x\":%.1f,\"angle_y\":%.1f}",
             tiltX, tiltY);
-          wsCmd.sendTXT(payload);
+          enqueueCmdMessage(payload);
         }
 
         // Feedback: LED rosso lampeggiante
@@ -2578,7 +2698,7 @@ void taskSensors(void* param) {
         xSemaphoreGive(sensorMutex);
 
         if (wsCmdConnected) {
-          wsCmd.sendTXT("{\"event\":\"tilt_recovered\"}");
+          enqueueCmdMessage("{\"event\":\"tilt_recovered\"}");
         }
         userLedOverride = false;
         Serial.println("[SENS] ✓ Inclinazione recuperata.");
@@ -2599,15 +2719,16 @@ void taskSensors(void* param) {
         sensorState.freefallDetected = true;
         xSemaphoreGive(sensorMutex);
 
-        if (wsCmdConnected) {
-          wsCmd.sendTXT("{\"event\":\"freefall_detected\"}");
-        }
-
         // Stop motori per sicurezza
         motorStop();
         setLedColor(255, 0, 0);
         userLedOverride = true;
         userLedOverrideUntil = millis() + 5000;
+
+        // La sicurezza locale non dipende dalla rete o dallo stato della coda.
+        if (wsCmdConnected) {
+          enqueueCmdMessage("{\"event\":\"freefall_detected\"}");
+        }
       }
 
       if (!inFreefall && sensorState.freefallDetected) {
@@ -2676,7 +2797,7 @@ void taskSensors(void* param) {
           sensorState.tiltAlert ? "true" : "false",
           sensorState.freefallDetected ? "true" : "false");
 
-        wsCmd.sendTXT(payload);
+        enqueueCmdTelemetry(payload);
 
         // Snapshot periodico per mantenere allineato il gemello digitale.
         sendRobotTwinState();

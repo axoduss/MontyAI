@@ -117,6 +117,7 @@ class RobotState:
         self.audio_buffer: list[bytes] = []
         self.audio_lock = asyncio.Lock() 
         self.is_recording = False
+        self.music_active = False
         self.current_state = "idle"
         self.led_color = {"r": 0, "g": 0, "b": 0}
         self.current_emotion = "neutral"          
@@ -198,11 +199,13 @@ def transcribe_audio(raw_bytes: bytes) -> str:
 
 async def send_music_to_esp32(pcm_bytes: bytes, title: str):
     """Invia audio musicale all'ESP32, interrompibile."""
-    if not robot.cmd_ws:
+    cmd_ws = robot.cmd_ws
+    if not cmd_ws:
         log.warning("[Music] Nessun ESP32 connesso")
         return
 
     music_abort_event.clear()
+    robot.music_active = True
     log.info("[Music] Invio '%s': %d bytes (%.1fs)",
              title, len(pcm_bytes), len(pcm_bytes) / (22050 * 2))
 
@@ -235,7 +238,11 @@ async def send_music_to_esp32(pcm_bytes: bytes, title: str):
 
         chunk = pcm_bytes[i:i + chunk_size]
         try:
-            await robot.cmd_ws.send_bytes(chunk)
+            # Usa il socket della sessione che ha ricevuto music_start. Se cade,
+            # non dereferenziare robot.cmd_ws (che può essere None o già nuovo).
+            if robot.cmd_ws is not cmd_ws:
+                raise ConnectionError("WebSocket ESP32 sostituito durante la musica")
+            await cmd_ws.send_bytes(chunk)
             chunks_sent += 1
             if chunks_sent % BATCH_SIZE == 0:
                 await asyncio.sleep(BATCH_DELAY)
@@ -259,6 +266,7 @@ async def send_music_to_esp32(pcm_bytes: bytes, title: str):
 
     log.info("[Music] %s: %d chunk inviati",
              "Interrotta" if aborted else "Completata", chunks_sent)
+    robot.music_active = False
 
 # ─── LLM  ──────────────────────────────────────────────────
 async def process_with_llm(text: str) -> dict:
@@ -304,8 +312,9 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
         text: testo da sintetizzare
         emotion: espressione degli occhi durante il parlato
     """
-    if not text or not robot.cmd_ws:
-        log.warning("[TTS] Skip: text=%s, cmd_ws=%s", bool(text), bool(robot.cmd_ws))
+    cmd_ws = robot.cmd_ws
+    if not text or not cmd_ws:
+        log.warning("[TTS] Skip: text=%s, cmd_ws=%s", bool(text), bool(cmd_ws))
         return
 
     log.info("[TTS] Sintesi: '%s'", text)
@@ -362,14 +371,22 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
         audio_bytes = await asyncio.to_thread(run_piper, text)
         if not audio_bytes:
             log.error("[TTS] Piper non ha prodotto audio.")
-            await safe_send_cmd(json.dumps({"cmd": "tts_end", "params": {}}))
+            if robot.cmd_ws is cmd_ws:
+                try:
+                    await cmd_ws.send_text(json.dumps({"cmd": "tts_end", "params": {}}))
+                except Exception as e:
+                    log.warning("[TTS] Invio tts_end fallito: %s", e)
             await set_robot_state("idle") 
             return
 
         log.info("[TTS] Audio generato: %d byte", len(audio_bytes))
 
-         # Invia segnale tts_start con emozione all'ESP32
-        await safe_send_cmd(json.dumps({
+        if robot.cmd_ws is not cmd_ws:
+            log.warning("[TTS] Invio annullato: WebSocket ESP32 disconnesso o sostituito durante la sintesi.")
+            return
+
+        # Invia start sullo stesso socket usato per tutto questo TTS.
+        await cmd_ws.send_text(json.dumps({
             "cmd": "tts_start",
             "params": {
                 "bytes": len(audio_bytes),
@@ -385,11 +402,14 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
         # Inviamo a gruppi di 8 chunk, poi aspettiamo
         BATCH_SIZE = 4
         BATCH_DELAY = 0.08  # 80ms di audio in 8 chunk
+        send_failed = False
         
         for i in range(0, len(audio_bytes), chunk_size):
             chunk = audio_bytes[i:i + chunk_size]
             try:
-                await robot.cmd_ws.send_bytes(chunk)
+                if robot.cmd_ws is not cmd_ws:
+                    raise ConnectionError("WebSocket ESP32 disconnesso o sostituito")
+                await cmd_ws.send_bytes(chunk)
                 chunks_sent += 1
                 
                 # Pacing: ogni BATCH_SIZE chunk, pausa
@@ -398,28 +418,36 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
                 
             except Exception as e:
                 log.warning("[TTS] Invio chunk %d fallito: %s", chunks_sent, e)
+                send_failed = True
                 break
 
-        # Attendi un breve delay per assicurarsi che l'ESP32 abbia finito di riprodurre
-        await asyncio.sleep(0.3)  # 300ms di buffer dopo la fine dell'audio
-        
-        # Invia segnale tts_end all'ESP32
-        await safe_send_cmd(json.dumps({
-            "cmd": "tts_end",
-            "params": {}
-        }))
+        if robot.cmd_ws is cmd_ws:
+            # Anche dopo un invio parziale, tts_end permette all'ESP32 di
+            # terminare l'audio già ricevuto senza attendere il timeout.
+            await asyncio.sleep(0.3)
+            try:
+                await cmd_ws.send_text(json.dumps({"cmd": "tts_end", "params": {}}))
+            except Exception as e:
+                send_failed = True
+                log.warning("[TTS] Invio tts_end fallito: %s", e)
+        else:
+            send_failed = True
 
-        log.info("[TTS] Completato: %d chunk inviati", chunks_sent)
+        if send_failed:
+            log.warning("[TTS] Interrotto: %d chunk inviati", chunks_sent)
+        else:
+            log.info("[TTS] Completato: %d chunk inviati", chunks_sent)
 
     except FileNotFoundError:
         log.error("[TTS] Piper non trovato! Installa con: pip install piper-tts")
     except Exception as e:
         log.error("[TTS] Errore: %s", repr(e), exc_info=True)
         #Anche in caso di errore, segnala fine TTS per sbloccare ESP32
-        try:
-            await safe_send_cmd(json.dumps({"cmd": "tts_end", "params": {}}))
-        except Exception:
-            pass
+        if robot.cmd_ws is cmd_ws:
+            try:
+                await cmd_ws.send_text(json.dumps({"cmd": "tts_end", "params": {}}))
+            except Exception:
+                pass
 
 
 # ─── INVIO COMANDI SICURO ────────────────────────────────────────────
@@ -1098,14 +1126,18 @@ async def ws_audio(ws: WebSocket):
                     
                 
                 # Durante musica: accumula per rilevare "stop"
-                if robot.current_state == "playing_music":
+                if robot.music_active:
                     async with robot.audio_lock:
                         robot.audio_buffer.append(msg["bytes"])
                         # Limita buffer a 3 secondi di audio durante musica
                         max_bytes = SAMPLE_RATE * 2 * 3  # 3 sec
                         total = sum(len(c) for c in robot.audio_buffer)
                         if total > max_bytes:
-                            robot.audio_buffer = robot.audio_buffer[-10:]  # Tieni solo gli ultimi chunk
+                            # Conserva la finestra più recente fino a 3 secondi;
+                            # tagliare sempre a 10 chunk poteva perdere l'inizio
+                            # della parola "stop" prima dell'end_of_speech.
+                            while robot.audio_buffer and total > max_bytes:
+                                total -= len(robot.audio_buffer.pop(0))
                     continue
                 
                 
@@ -1132,7 +1164,7 @@ async def ws_audio(ws: WebSocket):
                         sum(len(c) for c in robot.audio_buffer), robot.is_recording)
                         
                     # Durante musica: controlla se è un comando di stop
-                    if robot.current_state == "playing_music":
+                    if robot.music_active:
                         async with robot.audio_lock:
                             if robot.audio_buffer:
                                 audio_data = b"".join(robot.audio_buffer)
@@ -1141,7 +1173,8 @@ async def ws_audio(ws: WebSocket):
                                 audio_data = None
 
                         if audio_data and len(audio_data) > SAMPLE_RATE * 2 * 0.3:
-                            # STT rapido per vedere se è un comando stop
+                            # In modalità musica si usa lo STT solo per stop:
+                            # non avviare mai la pipeline/LLM standard.
                             asyncio.create_task(
                                 _check_music_stop_command(audio_data)
                             )
