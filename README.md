@@ -140,6 +140,9 @@ raccoglie fatti e preferenze durevoli, con data, emersi dalle conversazioni e da
 eventi significativi del robot o delle skill. Il server crea i file mancanti;
 puoi consultarli o modificarli manualmente. `memory.md` resta locale e viene
 escluso da Git per non condividere ricordi personali con il repository.
+Quando l'ESP32 completa l'avvio e collega audio e comandi, Monty inventa e
+pronuncia un saluto per Andrea usando il carattere e gli eventuali ricordi
+persistenti; il saluto viene riprodotto una sola volta per ogni accensione.
 
 ## 🔧 Development
 

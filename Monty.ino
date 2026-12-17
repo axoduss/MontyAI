@@ -179,6 +179,7 @@ void setState(RobotState newState) {
 
 bool wsAudioConnected = false;
 bool wsCmdConnected   = false;
+bool robotStartupEventSent = false;
 
 // Flag per LED override da comandi utente
 volatile bool userLedOverride = false;
@@ -510,6 +511,7 @@ EyeExpression parseExpression(const char* str);
 // ─── SETUP ───────────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
+  robotStartupEventSent = false;
   delay(500);
   Serial.println("\n[ROBOT] Avvio...");
 
@@ -1404,6 +1406,13 @@ void setupWebSockets() {
   Serial.println("[WS] WebSocket configurati.");
 }
 
+void notifyRobotStartupIfReady() {
+  if (robotStartupEventSent || !wsAudioConnected || !wsCmdConnected) return;
+  robotStartupEventSent = true;
+  enqueueCmdMessage("{\"event\":\"robot_startup\"}");
+  Serial.println("[WS] Evento di avvio inviato al server.");
+}
+
 // ─── WEBSOCKET EVENTS ────────────────────────────────────────────────────────
 void wsAudioEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
@@ -1411,6 +1420,7 @@ void wsAudioEvent(WStype_t type, uint8_t* payload, size_t length) {
       wsAudioConnected = true;
       Serial.println("[WS Audio] Connesso.");
       if (wsCmdConnected) display.setStartupPhase(STARTUP_READY);
+      notifyRobotStartupIfReady();
       break;
     case WStype_DISCONNECTED:
       wsAudioConnected = false;
@@ -1428,6 +1438,7 @@ void wsCmdEvent(WStype_t type, uint8_t* payload, size_t length) {
       Serial.println("[WS Cmd] Connesso.");
       if (wsAudioConnected) display.setStartupPhase(STARTUP_READY);
       enqueueCmdMessage("{\"type\":\"hello\",\"device\":\"robot-esp32s3\",\"version\":\"1.0\"}");
+      notifyRobotStartupIfReady();
       break;
 
     case WStype_DISCONNECTED:

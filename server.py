@@ -158,6 +158,7 @@ class RobotState:
         self.us_yaw: float = 0.0                 # heading corrente dal IMU
         self.last_us_broadcast: float = 0        # timestamp ultimo broadcast US        
         self.pending_profile_events: list[str] = []
+        self.startup_greeting_started = False
 
     def consume_profile_events(self) -> list[str]:
         events = self.pending_profile_events
@@ -318,7 +319,11 @@ async def send_music_to_esp32(pcm_bytes: bytes, title: str):
     robot.music_active = False
 
 # ─── LLM  ──────────────────────────────────────────────────
-async def process_with_llm(text: str, event_context: Optional[list[str]] = None) -> dict:
+async def process_with_llm(
+    text: str,
+    event_context: Optional[list[str]] = None,
+    temperature: float = 0.1,
+) -> dict:
     """Invia testo ad Ollama, riceve JSON comandi."""
     log.info("[LLM] Input: '%s'", text)
 
@@ -338,7 +343,7 @@ async def process_with_llm(text: str, event_context: Optional[list[str]] = None)
                 {"role": "system",  "content": build_system_prompt()},
                 {"role": "user",    "content": user_content}
             ],
-            options={"temperature": 0.1}
+            options={"temperature": temperature}
         )
         raw = response["message"]["content"].strip()
         log.info("[LLM] Output raw: %s", raw[:200])
@@ -593,6 +598,40 @@ def _format_skill_data_for_llm(skill_results: dict) -> str:
 
 
 # ─── PIPELINE PRINCIPALE ─────────────────────────────────────────────────────
+async def speak_startup_greeting():
+    """Genera e pronuncia un saluto spontaneo una volta per avvio dell'ESP32."""
+    if not robot.cmd_ws or not robot.audio_ws:
+        log.info("[Avvio] Saluto rimandato: WebSocket non pronti.")
+        return
+
+    prompt = (
+        "È appena iniziata una nuova accensione. Inventa un saluto breve, caldo e "
+        "spontaneo rivolto ad Andrea, in italiano, che apra la giornata con una "
+        "domanda su cosa fare insieme. Varia formulazione e tono: non usare sempre "
+        "la stessa frase. Lasciati ispirare dal mio carattere in soul.md e dagli "
+        "eventuali ricordi in memory.md, citando un ricordo solo se è davvero "
+        "presente e pertinente. Non inventare esperienze o dettagli personali. "
+        "Rispondi con il normale JSON richiesto dal sistema, senza comandi hardware; "
+        "includi una sola frase nel campo speech e un'emozione valida."
+    )
+    result = await process_with_llm(prompt, temperature=0.9)
+    speech = result.get("speech", "") if isinstance(result, dict) else ""
+    if not isinstance(speech, str) or not speech.strip() or speech.startswith("Errore nella comunicazione"):
+        speech = "Ciao Andrea! Eccomi, che cosa facciamo oggi?"
+    speech = speech.strip()
+    emotion = result.get("emotion", "happy") if isinstance(result, dict) else "happy"
+    if emotion not in VALID_EMOTIONS:
+        emotion = "happy"
+
+    log.info("[Avvio] Saluto: %s", speech)
+    await set_robot_state("speaking")
+    robot.log_event("startup_greeting", {"text": speech, "emotion": emotion})
+    try:
+        await synthesize_and_send(speech, emotion)
+    finally:
+        await set_robot_state("idle")
+
+
 async def _core_pipeline(text: str):
     """Logica centralizzata per l'elaborazione del testo: LLM → Comandi/Skill → TTS/Musica."""
     
@@ -1309,6 +1348,12 @@ async def ws_cmd(ws: WebSocket):
                 # Hello
                 if data.get("type") == "hello":
                     log.info("[WS Cmd] Hello da ESP32: %s", data)
+
+                elif data.get("event") == "robot_startup":
+                    log.info("[Avvio] ESP32 pronto, preparo il saluto.")
+                    if not robot.startup_greeting_started:
+                        robot.startup_greeting_started = True
+                        asyncio.create_task(speak_startup_greeting())
                     
                 # ACK comandi
                 elif data.get("ack"):
