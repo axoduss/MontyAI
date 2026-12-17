@@ -9,6 +9,7 @@ A conversational robot based on ESP32-S3 with voice control, animated eye displa
 - **Speech Synthesis**: TTS with Piper
 - **Eye Display**: OLED animations to express emotions
 - **Skill System**: Modular architecture to extend functionalities
+- **Persistent Persona and Memory**: `soul.md` and `memory.md` personalize the assistant across conversations
 - **Bidirectional Audio**: I2S Microphone (INMP441) + I2S Speaker (MAX98357A)
 - **Sensors**: BMP280 (pressure/temperature) + MPU6500 (accelerometer/gyroscope) + HC-SR04 (ultrasound) + bumper switch
 - **OTA Updates**: Over-the-air updates for the ESP32 firmware
@@ -129,6 +130,16 @@ The robot can express different emotions through the eye display:
 ## 🌐 Dashboard
 
 Open `dashboard.html` in your browser to monitor the robot's status and view real-time logs.
+
+## 🧠 Persona e memoria persistenti
+
+`soul.md` descrive la personalità iniziale di Monty. Il modello può proporne
+aggiornamenti solo per cambiamenti significativi o preferenze stabili; il server
+accetta proposte strutturate, le salva e annuncia a voce ogni modifica. `memory.md`
+raccoglie fatti e preferenze durevoli, con data, emersi dalle conversazioni e dagli
+eventi significativi del robot o delle skill. Il server crea i file mancanti;
+puoi consultarli o modificarli manualmente. `memory.md` resta locale e viene
+escluso da Git per non condividere ricordi personali con il repository.
 
 ## 🔧 Development
 

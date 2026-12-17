@@ -320,6 +320,9 @@ typedef struct {
   char payload[CMD_OUT_MAX_LEN + 1];
 } CmdOutMessage;
 
+static_assert(CMD_OUT_POOL_SIZE * sizeof(CmdOutMessage) <= 40 * 1024,
+              "WebSocket output pool exceeds the 40 KiB RAM budget");
+
 QueueHandle_t cmdOutPriorityQueue = NULL;
 QueueHandle_t cmdOutTelemetryQueue = NULL;
 QueueHandle_t cmdOutFreeQueue = NULL;
@@ -377,6 +380,18 @@ static bool enqueueCmdTelemetry(const char* payload, size_t length = 0) {
   // di quanto la rete riesca a smaltire, scartiamo il report nuovo senza
   // bloccare il task che lo ha prodotto.
   return enqueueCmdMessageTo(payload, length, cmdOutTelemetryQueue, false);
+}
+
+static bool appendScanPoint(char* payload, size_t capacity, size_t& used,
+                            float angle, float distance, bool isLast) {
+  if (!payload || used >= capacity) return false;
+  const size_t remaining = capacity - used;
+  const int written = snprintf(payload + used, remaining,
+                               "{\"a\":%.1f,\"d\":%.1f}%s",
+                               angle, distance, isLast ? "" : ",");
+  if (written < 0 || static_cast<size_t>(written) >= remaining) return false;
+  used += static_cast<size_t>(written);
+  return true;
 }
 
 static bool sendOneCmdMessage(QueueHandle_t queue) {
@@ -1193,24 +1208,35 @@ void usScan360() {
   // Invia dati completi al server
   if (wsCmdConnected) {
     // Invia come array JSON compatto
-    char header[64];
-    snprintf(header, sizeof(header),
-      "{\"event\":\"scan_complete\",\"points\":%d,\"data\":[", totalSteps);
-    
-    // Costruisci il payload completo (max ~1200 byte per 36 punti)
     char fullPayload[1400];
-    strcpy(fullPayload, header);
-    
+    const int headerLength = snprintf(fullPayload, sizeof(fullPayload),
+      "{\"event\":\"scan_complete\",\"points\":%d,\"data\":[", totalSteps);
+
+    bool payloadOk = headerLength > 0 &&
+                     static_cast<size_t>(headerLength) < sizeof(fullPayload);
+    size_t used = payloadOk ? static_cast<size_t>(headerLength) : 0;
     for (int i = 0; i < totalSteps; i++) {
-      char point[40];
-      snprintf(point, sizeof(point), "{\"a\":%.1f,\"d\":%.1f}%s",
-        usState.scanAngles[i], usState.scanData[i],
-        (i < totalSteps - 1) ? "," : "");
-      strcat(fullPayload, point);
+      if (!appendScanPoint(fullPayload, sizeof(fullPayload), used,
+                           usState.scanAngles[i], usState.scanData[i],
+                           i == totalSteps - 1)) {
+        payloadOk = false;
+        break;
+      }
     }
-    strcat(fullPayload, "]}");
-    
-    enqueueCmdMessage(fullPayload);
+    if (payloadOk && used < sizeof(fullPayload)) {
+      const int suffixLength = snprintf(fullPayload + used,
+                                        sizeof(fullPayload) - used, "]}");
+      payloadOk = suffixLength >= 0 &&
+                  static_cast<size_t>(suffixLength) < sizeof(fullPayload) - used;
+    } else {
+      payloadOk = false;
+    }
+
+    if (payloadOk) {
+      enqueueCmdMessage(fullPayload);
+    } else {
+      Serial.println("[US-SCAN] Payload scansione troppo grande, invio saltato.");
+    }
   }
   
   // Torna agli occhi
@@ -1871,6 +1897,7 @@ void handleCommand(const char* json) {
     xSemaphoreTake(usMutex, portMAX_DELAY);
     bool hasData = usState.scanComplete;
     uint8_t points = usState.scanPoints;
+    if (points > 36) points = 36;  // limite degli array scanAngles/scanData
     xSemaphoreGive(usMutex);
     
     if (!hasData || points == 0) {
@@ -1878,21 +1905,38 @@ void handleCommand(const char* json) {
     } else {
       // Invia i dati (stessa logica di scan_complete)
       char fullPayload[1400];
-      snprintf(fullPayload, sizeof(fullPayload),
+      const int headerLength = snprintf(fullPayload, sizeof(fullPayload),
         "{\"ack\":\"us_get_scan_data\",\"available\":true,\"points\":%d,\"data\":[", points);
-      
+
+      bool payloadOk = headerLength > 0 &&
+                       static_cast<size_t>(headerLength) < sizeof(fullPayload);
+      size_t used = payloadOk ? static_cast<size_t>(headerLength) : 0;
+
       xSemaphoreTake(usMutex, portMAX_DELAY);
       for (int i = 0; i < points; i++) {
-        char point[40];
-        snprintf(point, sizeof(point), "{\"a\":%.1f,\"d\":%.1f}%s",
-          usState.scanAngles[i], usState.scanData[i],
-          (i < points - 1) ? "," : "");
-        strcat(fullPayload, point);
+        if (!appendScanPoint(fullPayload, sizeof(fullPayload), used,
+                             usState.scanAngles[i], usState.scanData[i],
+                             i == points - 1)) {
+          payloadOk = false;
+          break;
+        }
       }
       xSemaphoreGive(usMutex);
-      
-      strcat(fullPayload, "]}");
-      enqueueCmdMessage(fullPayload);
+
+      if (payloadOk && used < sizeof(fullPayload)) {
+        const int suffixLength = snprintf(fullPayload + used,
+                                          sizeof(fullPayload) - used, "]}");
+        payloadOk = suffixLength >= 0 &&
+                    static_cast<size_t>(suffixLength) < sizeof(fullPayload) - used;
+      } else {
+        payloadOk = false;
+      }
+
+      if (payloadOk) {
+        enqueueCmdMessage(fullPayload);
+      } else {
+        enqueueCmdMessage("{\"ack\":\"us_get_scan_data\",\"available\":false,\"reason\":\"payload_too_large\"}");
+      }
     }
   }
 

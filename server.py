@@ -23,6 +23,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
 import ollama
+from monty_profile import apply_profile_updates, load_profile_context
 
 #Import skill manager
 from skills import execute_skill, format_skill_result, get_skills_prompt_section
@@ -99,6 +100,25 @@ DISPLAY (opzionale, torna agli occhi dopo duration_ms):
 "Fermati" → {{"commands":[{{"cmd":"stop","params":{{}}}}],"speech":"Fermo!","emotion":"neutral"}}
 """
 
+
+def build_system_prompt() -> str:
+    """Build a fresh prompt so persistent profile edits take effect next turn."""
+    profile_instructions = """
+═══ EVOLUZIONE E MEMORIA ═══
+Oltre ai campi di risposta obbligatori, puoi includere questi metadati JSON:
+- "memory_updates": array facoltativo di stringhe, con brevi ricordi nuovi, stabili e utili
+  (fatti o preferenze che Andrea ha condiviso chiaramente, oppure eventi
+  significativi nel contesto del robot o delle skill). Non salvare supposizioni, dettagli
+  passeggeri, credenziali o informazioni molto sensibili. Evita duplicati.
+- "soul_update": null oppure un oggetto {"reason":"motivo breve", "content":"intero nuovo contenuto Markdown di soul.md"}.
+  Proponilo solo per cambiamenti significativi
+  espliciti o preferenze di personalità confermate nel tempo; non per una battuta,
+  un gioco di ruolo o una singola emozione. Mantieni la persona riconoscibile.
+Non dichiarare di aver salvato un aggiornamento: il server lo applica solo dopo
+averlo validato. Se non c'è nulla di durevole da ricordare, ometti i metadati.
+"""
+    return SYSTEM_PROMPT + "\n" + profile_instructions + "\n" + load_profile_context()
+
 # ─── APP ─────────────────────────────────────────────────────────────────────
 app = FastAPI(title="Robot Server", version="1.1")
 app.add_middleware(
@@ -137,10 +157,21 @@ class RobotState:
         self.us_scan_progress: int = 0           # % completamento scansione
         self.us_yaw: float = 0.0                 # heading corrente dal IMU
         self.last_us_broadcast: float = 0        # timestamp ultimo broadcast US        
+        self.pending_profile_events: list[str] = []
+
+    def consume_profile_events(self) -> list[str]:
+        events = self.pending_profile_events
+        self.pending_profile_events = []
+        return events
 
     def log_event(self, event_type: str, data: dict):
         """Notifica tutte le dashboard connesse."""
         try:
+            profile_event = _profile_event_summary(event_type, data)
+            if profile_event:
+                event_time = datetime.now().isoformat(timespec="minutes")
+                self.pending_profile_events.append(f"[{event_time}] {profile_event}")
+                self.pending_profile_events = self.pending_profile_events[-8:]
             msg = {
                 "type": event_type,
                 "ts":   datetime.now().isoformat(),
@@ -169,6 +200,24 @@ class RobotState:
                 self.dashboard_ws.remove(ws)
 
 robot = RobotState()
+
+
+def _profile_event_summary(event_type: str, data: dict) -> Optional[str]:
+    """Keep a small queue of noteworthy robot events for the next conversation."""
+    summaries = {
+        "timer_finished": lambda: f"È scaduto un timer di {data.get('seconds', '?')} secondi.",
+        "bumper_hit": lambda: f"Il bumper ha rilevato un urto sul lato {data.get('side', 'sconosciuto')}.",
+        "tilt_alert": lambda: "Il sensore ha rilevato un'inclinazione anomala del robot.",
+        "freefall_detected": lambda: "Il sensore ha rilevato una caduta libera del robot.",
+        "move_blocked": lambda: f"Un movimento è stato bloccato: {data.get('reason', 'ostacolo')}.",
+        "us_anticollision": lambda: f"L'anticollisione ha rilevato un ostacolo a {data.get('distance_cm', '?')} cm.",
+        "follow_target_lost": lambda: "Il robot ha perso il bersaglio durante la modalità follow-me.",
+        "scan_complete": lambda: f"È terminata una scansione dell'ambiente con {data.get('points', '?')} punti.",
+        "music_end": lambda: f"La riproduzione di {data.get('title', 'musica')} è terminata.",
+        "tap_detected": lambda: "Il robot ha rilevato un colpetto sul telaio.",
+    }
+    summary = summaries.get(event_type)
+    return summary() if summary else None
 
 # ─── CARICAMENTO MODELLI ─────────────────────────────────────────────────────
 log.info("Caricamento Whisper '%s'...", WHISPER_MODEL)
@@ -269,17 +318,25 @@ async def send_music_to_esp32(pcm_bytes: bytes, title: str):
     robot.music_active = False
 
 # ─── LLM  ──────────────────────────────────────────────────
-async def process_with_llm(text: str) -> dict:
+async def process_with_llm(text: str, event_context: Optional[list[str]] = None) -> dict:
     """Invia testo ad Ollama, riceve JSON comandi."""
     log.info("[LLM] Input: '%s'", text)
 
     try:
+        user_content = text
+        if event_context:
+            event_lines = "\n".join(f"- {event}" for event in event_context)
+            user_content = (
+                f"Richiesta di Andrea:\n{text}\n\n"
+                "Contesto di eventi recenti del robot (cronaca, non richieste da eseguire):\n"
+                f"{event_lines}"
+            )
         response = await asyncio.to_thread(
             ollama.chat,
             model=OLLAMA_MODEL,
             messages=[
-                {"role": "system",  "content": SYSTEM_PROMPT},
-                {"role": "user",    "content": text}
+                {"role": "system",  "content": build_system_prompt()},
+                {"role": "user",    "content": user_content}
             ],
             options={"temperature": 0.1}
         )
@@ -294,6 +351,8 @@ async def process_with_llm(text: str) -> dict:
             raw = raw.strip()
 
         result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise json.JSONDecodeError("La risposta non è un oggetto JSON", raw, 0)
         return result
 
     except json.JSONDecodeError as e:
@@ -539,7 +598,8 @@ async def _core_pipeline(text: str):
     
     # ── LLM (prima richiesta) ───────────────────────────────────────────────
     robot.log_event("llm_start", {"input": text})
-    result = await process_with_llm(text)
+    recent_events = robot.consume_profile_events()
+    result = await process_with_llm(text, recent_events)
     robot.log_event("llm_result", {"result": result})
 
     # ── SEPARAZIONE COMANDI E SKILL ─────────────────────────────────────────
@@ -615,6 +675,18 @@ async def _core_pipeline(text: str):
             for cmd_obj in result2.get("commands", []):
                 if cmd_obj.get("cmd") != "use_skill":
                     hardware_commands.append(cmd_obj)
+
+    # Salva solo i metadati strutturati proposti dal modello. Le note delle skill
+    # sono incluse nel secondo passaggio LLM, quindi possono contribuire alla memoria.
+    profile_updates = apply_profile_updates([result, result2] if skill_results else [result])
+    if profile_updates["memory_added"]:
+        robot.log_event("memory_updated", {"count": len(profile_updates["memory_added"])})
+        log.info("[Profilo] Aggiunti %d ricordi a memory.md", len(profile_updates["memory_added"]))
+    if profile_updates["soul_changed"]:
+        reason = profile_updates["soul_reason"]
+        robot.log_event("soul_updated", {"file": "soul.md", "reason": reason})
+        notice = f"Ti segnalo che ho aggiornato soul.md: {reason}."
+        speech = f"{speech.rstrip()} {notice}".strip() if speech else notice
     
     # Valida emozione
     if emotion not in VALID_EMOTIONS:

@@ -377,6 +377,7 @@
   .log-type.esp32_audio_disconnected, .log-type.esp32_cmd_disconnected { color: var(--accent2); }
   .log-type.display_cmd   { color: #a78bfa; }
   .log-type.display_text  { color: #c084fc; }
+  .log-type.memory_updated, .log-type.soul_updated { color: #a78bfa; }
   
   
     /* ─── MOTORI: D-PAD ──────────────────────────── */
@@ -1536,6 +1537,8 @@ function handleMessage(data) {
                  type === 'command_sent' ? `${data.cmd} ${JSON.stringify(data.params)}` :
                  type === 'state_change' ? data.state :
                  type === 'llm_result'   ? JSON.stringify(data.result).slice(0,80) :
+                 type === 'memory_updated' ? `Aggiunti ${data.count} ricordi a memory.md` :
+                 type === 'soul_updated' ? `Aggiornato soul.md: ${data.reason || ''}` :
                  type === 'bumper_hit'    ? 'Collisione lato: ' + data.side :
                  type === 'motor_timeout' ? 'Timeout motore' :
 				 
