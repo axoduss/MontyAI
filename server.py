@@ -810,7 +810,7 @@ async def notify_timer_finished(seconds: int):
 
 COMMAND_CATEGORIES = {
     "motor": {"move_forward", "move_backward", "turn_left", "turn_right", "stop"},
-    "led":   {"set_led", "set_led_off"},
+    "led":   {"set_led", "set_led_off", "set_led_rainbow"},
     "display": {"display_expression", "display_look", "display_text", 
                 "display_progress", "display_icon", "display_split", "display_eyes"},
     "ultrasonic": {"us_get_distance", "us_set_mode", "us_scan", 
@@ -907,7 +907,7 @@ async def execute_command(cmd_obj: dict):
         return result
     
     allowed = {
-        "set_led", "set_led_off",
+        "set_led", "set_led_off", "set_led_rainbow",
         "move_forward", "move_backward",
         "turn_left", "turn_right", "stop",
         "display_expression", "display_look", "display_text",

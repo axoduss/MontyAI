@@ -183,6 +183,7 @@ bool wsCmdConnected   = false;
 // Flag per LED override da comandi utente
 volatile bool userLedOverride = false;
 volatile uint32_t userLedOverrideUntil = 0;
+volatile bool rainbowLedEffect = false;
 #define LED_OVERRIDE_DURATION_MS 60000  // mantieni colore utente per 60s
 
 
@@ -1560,6 +1561,7 @@ void handleCommand(const char* json) {
 
    
     userLedOverride = true;
+    rainbowLedEffect = false;
     userLedOverrideUntil = millis() + LED_OVERRIDE_DURATION_MS;
     // ACK con info LED
     char ack[100];
@@ -1580,7 +1582,16 @@ void handleCommand(const char* json) {
     strip.clear();
     strip.show();
     userLedOverride = false;
+    rainbowLedEffect = false;
     enqueueCmdMessage("{\"ack\":\"set_led_off\"}");
+  }
+
+  // ── set_led_rainbow: attiva l'animazione arcobaleno sulla catena ──
+  else if (strcmp(cmd, "set_led_rainbow") == 0) {
+    rainbowLedEffect = true;
+    userLedOverride = true;
+    userLedOverrideUntil = millis() + LED_OVERRIDE_DURATION_MS;
+    enqueueCmdMessage("{\"ack\":\"set_led_rainbow\"}");
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -2296,6 +2307,14 @@ void taskStatusLed(void* param) {
     // Se l'utente ha impostato un colore LED, non sovrascrivere
     if (userLedOverride) {
       if (millis() < userLedOverrideUntil) {
+        if (rainbowLedEffect) {
+          const uint16_t offset = (uint16_t)(tick * 700);
+          for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++) {
+            const uint16_t hue = offset + (uint32_t)i * 65535UL / NEOPIXEL_COUNT;
+            strip.setPixelColor(i, strip.ColorHSV(hue, 255, 255));
+          }
+          strip.show();
+        }
         // Override attivo — non toccare i LED
         lastState = (RobotState)-1;  // reset per rientrare correttamente dopo
         vTaskDelay(pdMS_TO_TICKS(80));
@@ -2303,6 +2322,7 @@ void taskStatusLed(void* param) {
       } else {
         // Override scaduto — torna al controllo automatico
         userLedOverride = false;
+        rainbowLedEffect = false;
         Serial.println("[LED] Override scaduto, torno a status.");
       }
     }

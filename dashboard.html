@@ -128,14 +128,14 @@
     flex-direction: column;
     align-items: center;
     justify-content: flex-start;
-    padding: 32px 20px;
-    gap: 28px;
+    padding: 24px 20px;
+    gap: 18px;
   }
 
   /* Robot SVG body */
   .robot-container {
     position: relative;
-    width: 220px;
+    width: min(300px, 42vw);
   }
 
   .robot-svg { width: 100%; }
@@ -144,16 +144,20 @@
   .led-strip {
     display: flex;
     flex-wrap: wrap;
-    gap: 7px;
-    margin-top: 8px;
+    gap: 9px;
+    margin-top: 10px;
     justify-content: center;
-    max-width: 260px;
+    max-width: 320px;
   }
 
-  .led-strip .led-dot { width: 14px; height: 14px; }
-  .led-strip .led-dot::after { top: 2px; left: 3px; width: 5px; height: 3px; }
-  .led-groups { display:flex; flex-direction:column; align-items:center; gap:5px; }
-  .led-zone-label { font-family:var(--mono); font-size:8px; color:var(--text-dim); letter-spacing:1px; }
+  .led-strip .led-dot { width: 24px; height: 24px; }
+  .led-strip .led-dot::after { top: 3px; left: 5px; width: 7px; height: 4px; }
+  .led-groups { display:flex; flex-direction:column; align-items:center; gap:10px; }
+  .led-zone-label { font-family:var(--mono); font-size:10px; color:var(--text-dim); letter-spacing:1.5px; }
+  .led-map { padding: 12px 22px; border:1px solid var(--border); border-radius:8px; background:rgba(0,0,0,.18); }
+  .led-map-title { font-family:var(--mono); font-size:11px; color:var(--accent); text-align:center; letter-spacing:2px; margin-bottom:12px; }
+  #st-led-val { font-size:10px; color:var(--text-dim); white-space:nowrap; }
+  .status-row:has(#st-led-val) .status-val { gap:8px; min-width:0; }
 
   .led-dot {
     width: 28px; height: 28px;
@@ -854,7 +858,7 @@
       <span class="status-val" id="st-state">—</span>
     </div>
     <div class="status-row">
-      <span class="status-key">LED COLOR</span>
+      <span class="status-key">LED</span>
       <span class="status-val">
         <span class="color-preview" id="st-led-preview"></span>
         <span id="st-led-val">—</span>
@@ -895,31 +899,46 @@
 
     <!-- Robot SVG semplificato -->
     <div class="robot-container">
-      <svg class="robot-svg" viewBox="0 0 200 280" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <!-- Corpo -->
-        <rect x="45" y="90" width="110" height="100" rx="8" fill="#0d1319" stroke="#1a2535" stroke-width="2"/>
-        <!-- Testa -->
-        <rect x="60" y="30" width="80" height="60" rx="10" fill="#0d1319" stroke="#1a2535" stroke-width="2"/>
-        <!-- Occhi -->
-        <rect x="72" y="46" width="20" height="14" rx="3" fill="#111" id="eye-l"/>
-        <rect x="108" y="46" width="20" height="14" rx="3" fill="#111" id="eye-r"/>
-        <!-- Antenna -->
-        <line x1="100" y1="30" x2="100" y2="14" stroke="#1a2535" stroke-width="2"/>
-        <circle cx="100" cy="11" r="4" fill="#1a2535" id="antenna-dot"/>
-        <!-- Collo -->
-        <rect x="90" y="88" width="20" height="6" rx="2" fill="#1a2535"/>
-        <!-- Griglia corpo -->
-        <rect x="58" y="105" width="35" height="25" rx="3" fill="#111" stroke="#1a2535"/>
-        <rect x="107" y="105" width="35" height="25" rx="3" fill="#111" stroke="#1a2535"/>
-        <rect x="58" y="140" width="84" height="15" rx="3" fill="#111" stroke="#1a2535"/>
-        <!-- Braccia -->
-        <rect x="16" y="95" width="30" height="18" rx="4" fill="#0d1319" stroke="#1a2535" stroke-width="2"/>
-        <rect x="154" y="95" width="30" height="18" rx="4" fill="#0d1319" stroke="#1a2535" stroke-width="2"/>
-        <!-- Ruote (motori) -->
-        <ellipse cx="68" cy="210" rx="22" ry="14" fill="#111" stroke="#1a2535" stroke-width="2" id="wheel-l"/>
-        <ellipse cx="132" cy="210" rx="22" ry="14" fill="#111" stroke="#1a2535" stroke-width="2" id="wheel-r"/>
-        <!-- Pinza -->
-        <rect x="84" y="225" width="32" height="8" rx="3" fill="#0d1319" stroke="#1a2535" stroke-width="1.5" id="gripper"/>
+      <svg class="robot-svg" viewBox="0 0 240 300" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Monty, robot assistente">
+        <defs>
+          <linearGradient id="bot-shell" x1="35" y1="30" x2="205" y2="265" gradientUnits="userSpaceOnUse"><stop stop-color="#263746"/><stop offset=".52" stop-color="#111d29"/><stop offset="1" stop-color="#090f16"/></linearGradient>
+          <linearGradient id="bot-face" x1="65" y1="56" x2="175" y2="132" gradientUnits="userSpaceOnUse"><stop stop-color="#122b39"/><stop offset="1" stop-color="#09141e"/></linearGradient>
+          <linearGradient id="bot-metal" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#6c8492"/><stop offset="1" stop-color="#263746"/></linearGradient>
+          <filter id="bot-glow" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="3" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        </defs>
+        <!-- Antenna and head -->
+        <path d="M120 45V28" stroke="#536b7b" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="120" cy="22" r="9" fill="#18303d" stroke="#395767" stroke-width="3"/>
+        <circle cx="120" cy="22" r="4" fill="#20e6d2" id="antenna-dot" filter="url(#bot-glow)"/>
+        <path d="M65 72Q65 55 83 55H157Q175 55 175 73V116Q175 134 157 134H83Q65 134 65 116V72Z" fill="url(#bot-shell)" stroke="#536b7b" stroke-width="4"/>
+        <path d="M74 78Q74 66 87 66H153Q166 66 166 79V108Q166 121 153 121H87Q74 121 74 108V78Z" fill="url(#bot-face)" stroke="#203b4b" stroke-width="2"/>
+        <path d="M50 82Q40 82 40 94V105Q40 116 51 116" stroke="#40596a" stroke-width="7" stroke-linecap="round"/>
+        <path d="M190 82Q200 82 200 94V105Q200 116 189 116" stroke="#40596a" stroke-width="7" stroke-linecap="round"/>
+        <ellipse cx="99" cy="94" rx="9" ry="13" fill="#071018" stroke="#294b5b" stroke-width="2"/>
+        <ellipse cx="141" cy="94" rx="9" ry="13" fill="#071018" stroke="#294b5b" stroke-width="2"/>
+        <ellipse cx="99" cy="94" rx="5" ry="9" fill="#00d9f5" id="eye-l" filter="url(#bot-glow)"/>
+        <ellipse cx="141" cy="94" rx="5" ry="9" fill="#00d9f5" id="eye-r" filter="url(#bot-glow)"/>
+        <path d="M108 116Q120 124 132 116" stroke="#5d8794" stroke-width="2.5" stroke-linecap="round"/>
+        <rect x="106" y="135" width="28" height="13" rx="6" fill="url(#bot-metal)"/>
+        <!-- Rounded body and shoulder joints -->
+        <path d="M67 151Q67 143 78 143H162Q173 143 173 154V234Q173 246 161 246H79Q67 246 67 234V151Z" fill="url(#bot-shell)" stroke="#536b7b" stroke-width="4"/>
+        <circle cx="62" cy="166" r="13" fill="#152530" stroke="#617989" stroke-width="4"/>
+        <circle cx="178" cy="166" r="13" fill="#152530" stroke="#617989" stroke-width="4"/>
+        <path d="M50 170L39 201Q36 211 44 215L52 218L65 183" fill="url(#bot-shell)" stroke="#536b7b" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M190 170L201 201Q204 211 196 215L188 218L175 183" fill="url(#bot-shell)" stroke="#536b7b" stroke-width="4" stroke-linejoin="round"/>
+        <rect x="82" y="158" width="76" height="67" rx="15" fill="#0a141d" stroke="#294351" stroke-width="2"/>
+        <circle cx="120" cy="178" r="10" fill="#122a35" stroke="#3b6270" stroke-width="2"/>
+        <circle cx="120" cy="178" r="4" fill="#28e5d2"/>
+        <rect x="98" y="197" width="44" height="28" rx="6" fill="#111d27" stroke="#344b58" stroke-width="2"/>
+        <rect x="103" y="202" width="34" height="18" rx="3" fill="#101820" stroke="#1a2535" id="body-sensor"/>
+        <rect x="98" y="202" width="44" height="18" rx="3" fill="none" stroke="transparent" id="body-grid-outline"/>
+        <!-- Treads and caster -->
+        <path d="M69 245H171Q183 245 183 257V267Q183 279 171 279H69Q57 279 57 267V257Q57 245 69 245Z" fill="#090e14" stroke="#536b7b" stroke-width="4"/>
+        <path d="M72 253H168Q174 253 174 260V264Q174 271 168 271H72Q66 271 66 264V260Q66 253 72 253Z" fill="#172630" stroke="#304654" stroke-width="2"/>
+        <path d="M80 256V268M96 256V268M112 256V268M128 256V268M144 256V268M160 256V268" stroke="#536b7b" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="120" cy="262" r="8" fill="#0a1118" stroke="#38cfc4" stroke-width="2" id="wheel-l"/>
+        <circle cx="120" cy="262" r="3" fill="#38cfc4" id="wheel-r"/>
+        <path d="M112 282H128M108 288H132" stroke="#708795" stroke-width="3" stroke-linecap="round" id="gripper"/>
       </svg>
     </div>
 
@@ -934,7 +953,8 @@
 
     <!-- LED strip -->
     <div>
-      <div style="font-family:var(--mono);font-size:10px;color:var(--text-dim);text-align:center;margin-bottom:8px;letter-spacing:2px;">WS2812 × 20 · ORDINE CATENA</div>
+      <div class="led-map">
+      <div class="led-map-title">CATENA WS2812 · 20 LED</div>
       <div class="led-groups">
        <div><div class="led-zone-label">ATTUALI · 0–3</div><div class="led-strip">
         <div class="led-dot" id="led0"></div><div class="led-dot" id="led1"></div><div class="led-dot" id="led2"></div><div class="led-dot" id="led3"></div>
@@ -945,6 +965,7 @@
        <div><div class="led-zone-label">FRONTE DESTRO · 12–19</div><div class="led-strip">
         <div class="led-dot" id="led12"></div><div class="led-dot" id="led13"></div><div class="led-dot" id="led14"></div><div class="led-dot" id="led15"></div><div class="led-dot" id="led16"></div><div class="led-dot" id="led17"></div><div class="led-dot" id="led18"></div><div class="led-dot" id="led19"></div>
        </div></div>
+      </div>
       </div>
     </div>
 
@@ -1182,6 +1203,7 @@
         <div style="flex:1;">
           <div class="btn-row">
             <button class="btn btn-primary" onclick="sendLed()">INVIA LED</button>
+            <button class="btn" onclick="sendLedRainbow()">🌈 ARCOBALENO</button>
             <button class="btn btn-danger" onclick="sendLedOff()">OFF</button>
           </div>
         </div>
@@ -1632,7 +1654,8 @@ function updateLeds(leds, brightness = 255) {
   currentLed = allEqual ? colors[0] : { r: 0, g: 0, b: 0 };
   const preview = document.getElementById('st-led-preview');
   preview.style.background = `linear-gradient(90deg, ${colors.map(c => `rgb(${c.r},${c.g},${c.b})`).join(', ')})`;
-  document.getElementById('st-led-val').textContent = colors.map((c, i) => `L${i} #${[c.r,c.g,c.b].map(v => v.toString(16).padStart(2,'0')).join('')}`).join(' ');
+  const activeCount = colors.filter(c => c.r + c.g + c.b > 0).length;
+  document.getElementById('st-led-val').textContent = `${activeCount}/20 accesi`;
 }
 
 function renderRobotState(snapshot, receivedAt) {
@@ -1945,17 +1968,17 @@ function updateUltrasonicDisplay(data) {
   
   
   // Aggiorna indicatore distanza sul robot SVG (colore griglia corpo)
-  const bodyGrid = document.querySelector('.robot-svg rect[x="58"][y="140"]');
+  const bodyGrid = document.getElementById('body-sensor');
   if (bodyGrid) {
     if (dist > 0 && dist <= 20) {
-      bodyGrid.setAttribute('fill', '#ff3d7140');
+      bodyGrid.setAttribute('fill', '#6b2635');
       bodyGrid.setAttribute('stroke', '#ff3d71');
     } else if (dist > 0 && dist <= 40) {
-      bodyGrid.setAttribute('fill', '#ffcc0030');
+      bodyGrid.setAttribute('fill', '#62501f');
       bodyGrid.setAttribute('stroke', '#ffcc00');
     } else {
-      bodyGrid.setAttribute('fill', '#111');
-      bodyGrid.setAttribute('stroke', '#1a2535');
+      bodyGrid.setAttribute('fill', '#101820');
+      bodyGrid.setAttribute('stroke', '#344b58');
     }
   }
   
@@ -2652,6 +2675,10 @@ function sendLed() {
 
 function sendLedOff() {
   sendManualCmd({ cmd: 'set_led_off', params: {} });
+}
+
+function sendLedRainbow() {
+  sendManualCmd({ cmd: 'set_led_rainbow', params: {} });
 }
 
 // ─── COMANDI DISPLAY OLED ─────────────────────────────
