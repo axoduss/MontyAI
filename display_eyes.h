@@ -20,8 +20,12 @@ enum DisplayMode {
   DMODE_ICON,       // Icona + testo
   DMODE_PROGRESS,   // Barra di progresso
   DMODE_CUSTOM_GFX, // Grafica custom (pixel art, forme)
-  DMODE_SPLIT       // Metà occhi, metà info
+  DMODE_SPLIT,      // Metà occhi, metà info
+  DMODE_STARTUP,    // Boot e connessione al server
+  DMODE_MUSIC       // Equalizzatore animato
 };
+
+enum StartupPhase { STARTUP_WIFI, STARTUP_SERVER, STARTUP_READY };
 
 // ─── ESPRESSIONI OCCHI ───────────────────────────────────────────────────────
 enum EyeExpression {
@@ -91,6 +95,9 @@ struct DisplayState {
   
   // Timeout per tornare agli occhi
   uint32_t customModeUntilMs = 0;
+  StartupPhase startupPhase = STARTUP_WIFI;
+  uint32_t startupReadyMs = 0;
+  char musicTitle[32] = "";
   
   // Parametri occhi (per animazione fluida)
   float leftEyeOpenness = 1.0f;   // 0.0 = chiuso, 1.0 = aperto
@@ -134,6 +141,33 @@ public:
     
     Serial.println("[DISP] SSD1306 pronto.");
     return true;
+  }
+
+  void showStartup() {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    state.mode = DMODE_STARTUP;
+    state.startupPhase = STARTUP_WIFI;
+    state.startupReadyMs = 0;
+    state.customModeUntilMs = 0;
+    xSemaphoreGive(mutex);
+  }
+
+  void setStartupPhase(StartupPhase phase) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    if (state.mode == DMODE_STARTUP) {
+      state.startupPhase = phase;
+      if (phase == STARTUP_READY) state.startupReadyMs = millis();
+    }
+    xSemaphoreGive(mutex);
+  }
+
+  void showMusic(const char* title) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    state.mode = DMODE_MUSIC;
+    strncpy(state.musicTitle, title ? title : "Musica", sizeof(state.musicTitle) - 1);
+    state.musicTitle[sizeof(state.musicTitle) - 1] = '\0';
+    state.customModeUntilMs = 0;
+    xSemaphoreGive(mutex);
   }
   
   // ── Imposta espressione (thread-safe) ───────────────────────────────────
@@ -196,6 +230,12 @@ public:
     xSemaphoreTake(mutex, portMAX_DELAY);
     
     uint32_t now = millis();
+
+    if (state.mode == DMODE_STARTUP && state.startupPhase == STARTUP_READY &&
+        now - state.startupReadyMs >= 1200) {
+      state.mode = DMODE_EYES;
+      state.customModeUntilMs = 0;
+    }
     
     // Check timeout modalità custom → torna a occhi
     if (state.mode != DMODE_EYES && state.customModeUntilMs > 0 
@@ -220,6 +260,12 @@ public:
       case DMODE_ICON:
         drawIcon();
         break;
+      case DMODE_STARTUP:
+        drawStartup(now);
+        break;
+      case DMODE_MUSIC:
+        drawMusic(now);
+        break;
       case DMODE_SPLIT:
         drawSplit();
         break;
@@ -233,6 +279,56 @@ public:
   }
 
 private:
+  void drawStartup(uint32_t now) {
+    const char* label = state.startupPhase == STARTUP_WIFI ? "WiFi" :
+                        state.startupPhase == STARTUP_SERVER ? "Server" : "Connesso!";
+    oled.setTextSize(1);
+    oled.setTextWrap(false);
+    oled.setCursor(0, 8);
+    oled.print("MONTY / AVVIO");
+    oled.drawFastHLine(0, 20, SCREEN_WIDTH, SSD1306_WHITE);
+    oled.setTextSize(2);
+    oled.setCursor(20, 29);
+    oled.print(label);
+
+    if (state.startupPhase == STARTUP_READY) {
+      oled.drawCircle(108, 38, 8, SSD1306_WHITE);
+      oled.drawLine(104, 38, 107, 41, SSD1306_WHITE);
+      oled.drawLine(107, 41, 113, 34, SSD1306_WHITE);
+    } else {
+      const uint8_t active = (now / 180) % 8;
+      for (uint8_t i = 0; i < 8; ++i) {
+        const int16_t x = 36 + i * 8;
+        if (i == active) oled.fillCircle(x, 57, 3, SSD1306_WHITE);
+        else oled.drawCircle(x, 57, 2, SSD1306_WHITE);
+      }
+    }
+  }
+
+  void drawMusic(uint32_t now) {
+    // Equalizzatore decorativo temporizzato, indipendente dal volume audio.
+    static const uint8_t heights[] = {7, 13, 19, 25, 31, 25, 19, 13, 7, 13, 19, 25};
+    const uint8_t count = sizeof(heights) / sizeof(heights[0]);
+    const int16_t barWidth = 6;
+    const int16_t gap = 4;
+    const int16_t totalWidth = count * barWidth + (count - 1) * gap;
+    const int16_t startX = (SCREEN_WIDTH - totalWidth) / 2;
+
+    oled.setTextSize(1);
+    oled.setTextWrap(false);
+    oled.setCursor(0, 2);
+    oled.print("IN RIPRODUZIONE");
+    oled.drawFastHLine(0, 13, SCREEN_WIDTH, SSD1306_WHITE);
+    for (uint8_t i = 0; i < count; ++i) {
+      const uint8_t h = heights[(i + (now / 120) % count) % count];
+      oled.fillRect(startX + i * (barWidth + gap), 49 - h, barWidth, h, SSD1306_WHITE);
+    }
+
+    oled.drawFastHLine(0, 52, SCREEN_WIDTH, SSD1306_WHITE);
+    oled.setCursor(0, 56);
+    oled.print(state.musicTitle[0] ? state.musicTitle : "Musica");
+  }
+
   // ══════════════════════════════════════════════════════════════════════════
   // ANIMAZIONI AUTONOME
   // ══════════════════════════════════════════════════════════════════════════

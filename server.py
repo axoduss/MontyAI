@@ -57,7 +57,7 @@ _EMOTIONS_STR = ", ".join(VALID_EMOTIONS)
 
 SYSTEM_PROMPT = f"""Sei Monty, un robot. Il tuo padrone si chiama Andrea.
 
-Hardware: 4 LED NeoPixel (0-3), 2 motori DC differenziali, 2 bumper, microfono, speaker, display OLED 128x64, sensore BMP280 (temperatura + pressione barometrica), IMU (accelerometro + giroscopio), sensore ultrasuoni HC-SR04 frontale.
+Hardware: catena da 20 LED NeoPixel (0-3 attuali, 4-11 fronte sinistro, 12-19 fronte destro), 2 motori DC differenziali, 2 bumper, microfono, speaker, display OLED 128x64, sensore BMP280 (temperatura + pressione barometrica), IMU (accelerometro + giroscopio), sensore ultrasuoni HC-SR04 frontale.
 
 Rispondi SEMPRE e SOLO con JSON valido:
 {{"commands":[...],"speech":"<max 2 frasi>","emotion":"<emozione>"}}
@@ -68,7 +68,7 @@ Campo opzionale: "display":{{...}}
 
 ═══ COMANDI ═══
 LED:
-- set_led: {{"r":0-255,"g":0-255,"b":0-255}} oppure {{"led":0-3,"r","g","b"}} per singolo LED
+- set_led: {{"r":0-255,"g":0-255,"b":0-255}} oppure {{"led":0-19,"r","g","b"}} per singolo LED
 - set_led_off: {{}}
 
 MOTORI (speed:0-255, duration_ms:0-10000, USA SEMPRE duration_ms>0):
@@ -928,7 +928,7 @@ async def execute_command(cmd_obj: dict):
         # Validazione indice LED singolo (opzionale)
         if "led" in params:
             led_idx = int(params["led"])
-            if 0 <= led_idx <= 3:
+            if 0 <= led_idx < 20:
                 params["led"] = led_idx
             else:
                 log.warning("[CMD] Indice LED %d fuori range, rimosso.", led_idx)
@@ -1320,20 +1320,20 @@ async def ws_cmd(ws: WebSocket):
                     # firmware riallinea l'intero stato.
                     if ack_type == "set_led" or ack_type == "set_led_off":
                         current_leds = robot.twin_state.get("leds") or [
-                            {"r": 0, "g": 0, "b": 0} for _ in range(4)
+                            {"r": 0, "g": 0, "b": 0} for _ in range(20)
                         ]
-                        current_leds = [dict(led) for led in current_leds[:4]]
-                        while len(current_leds) < 4:
+                        current_leds = [dict(led) for led in current_leds[:20]]
+                        while len(current_leds) < 20:
                             current_leds.append({"r": 0, "g": 0, "b": 0})
                         if ack_type == "set_led_off":
-                            current_leds = [{"r": 0, "g": 0, "b": 0} for _ in range(4)]
+                            current_leds = [{"r": 0, "g": 0, "b": 0} for _ in range(20)]
                         else:
                             color = {key: int(data.get(key, 0)) for key in ("r", "g", "b")}
                             index = data.get("led")
-                            if isinstance(index, int) and 0 <= index < 4:
+                            if isinstance(index, int) and 0 <= index < 20:
                                 current_leds[index] = color
                             else:
-                                current_leds = [dict(color) for _ in range(4)]
+                                current_leds = [dict(color) for _ in range(20)]
                         robot.twin_state["leds"] = current_leds
                         robot.twin_state_updated_at = time.time()
                         if all(led == current_leds[0] for led in current_leds):
@@ -1375,7 +1375,7 @@ async def ws_cmd(ws: WebSocket):
                     robot.display_mode = display.get("mode", robot.display_mode)
                     robot.current_emotion = display.get("expression", robot.current_emotion)
                     leds = snapshot.get("leds") or []
-                    if len(leds) == 4 and all(led == leds[0] for led in leds):
+                    if len(leds) == 20 and all(led == leds[0] for led in leds):
                         robot.led_color = dict(leds[0])
                     robot.log_event("robot_state", snapshot)
 

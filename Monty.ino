@@ -49,7 +49,13 @@ const char* WS_CMD_PATH    = "/cmd";
 
 // NeoPixel WS2812
 #define NEOPIXEL_PIN  48
-#define NEOPIXEL_COUNT 4
+#define NEOPIXEL_COUNT 20
+// Indici della catena: LED 0-3 già presenti, poi due gruppi frontali da 8.
+#define NEOPIXEL_EXISTING_START 0
+#define NEOPIXEL_EXISTING_COUNT 4
+#define NEOPIXEL_FRONT_LEFT_START 4
+#define NEOPIXEL_FRONT_COUNT 8
+#define NEOPIXEL_FRONT_RIGHT_START (NEOPIXEL_FRONT_LEFT_START + NEOPIXEL_FRONT_COUNT)
 
 // Motore sinistro
 #define MOT_L_IN1  GPIO_NUM_19
@@ -521,14 +527,18 @@ void setup() {
 
   setupSensors();    // Wire.begin(17, 18) — bus 0, 400kHz
   setupUltrasonic(); // Wire1_US.begin(9, 10) — bus 1, 100kHz
-  
-  setupWiFi();
-  setupOTA();
 
-   // Display OLED
+  // Avvia il display prima delle connessioni, così la schermata di boot è visibile.
   if (!display.begin()) {
     Serial.println("[SETUP] ERRORE: Display non trovato!");
+  } else {
+    display.showStartup();
+    xTaskCreatePinnedToCore(taskDisplay, "DispTask", 8192, NULL, 2, &taskDisplayHandle, 0);
   }
+
+  setupWiFi();
+  display.setStartupPhase(STARTUP_SERVER);
+  setupOTA();
 
   // La coda contiene PUNTATORI a TtsChunk, non blocchi da 1024 byte
   ttsQueue = xQueueCreate(TTS_QUEUE_SIZE, sizeof(TtsChunk));
@@ -563,7 +573,6 @@ void setup() {
   xTaskCreatePinnedToCore(taskMotorWatchdog, "MotTask",  4096, NULL, 3, &taskMotorHandle,  0);
   xTaskCreatePinnedToCore(taskBumperMonitor, "BumpTask", 4096, NULL, 6, &taskBumperHandle, 0);
   xTaskCreatePinnedToCore(taskCommandProcessor, "CmdTask",  8192, NULL, 7, &taskCmdHandle,      0);
-  xTaskCreatePinnedToCore(taskDisplay, "DispTask", 8192, NULL, 2, &taskDisplayHandle, 0);
   xTaskCreatePinnedToCore(taskSensors, "SensTask", 4096, NULL, 2, &taskSensorsHandle, 0);
   xTaskCreatePinnedToCore(taskUltrasonic, "USTask", 8192, NULL, 5, &taskUltrasonicHandle, 0);
 
@@ -729,6 +738,16 @@ void setLedColor(uint8_t r, uint8_t g, uint8_t b) {
   strip.show();
 }
 
+// Imposta un colore uniforme su una zona della catena NeoPixel.
+void setLedZoneColor(uint8_t start, uint8_t count, uint8_t r, uint8_t g, uint8_t b) {
+  if (start >= NEOPIXEL_COUNT) return;
+  uint8_t end = min((int)NEOPIXEL_COUNT, (int)start + count);
+  for (uint8_t i = start; i < end; i++) {
+    strip.setPixelColor(i, strip.Color(r, g, b));
+  }
+  strip.show();
+}
+
 const char* robotStateName(RobotState state) {
   switch (state) {
     case IDLE: return "idle";
@@ -756,6 +775,8 @@ const char* displayModeName(DisplayMode mode) {
     case DMODE_PROGRESS: return "progress";
     case DMODE_CUSTOM_GFX: return "custom_gfx";
     case DMODE_SPLIT: return "split";
+    case DMODE_STARTUP: return "startup";
+    case DMODE_MUSIC: return "music";
     default: return "eyes";
   }
 }
@@ -1388,10 +1409,12 @@ void wsAudioEvent(WStype_t type, uint8_t* payload, size_t length) {
     case WStype_CONNECTED:
       wsAudioConnected = true;
       Serial.println("[WS Audio] Connesso.");
+      if (wsCmdConnected) display.setStartupPhase(STARTUP_READY);
       break;
     case WStype_DISCONNECTED:
       wsAudioConnected = false;
       Serial.println("[WS Audio] Disconnesso.");
+      display.setStartupPhase(STARTUP_SERVER);
       break;
     default: break;
   }
@@ -1402,12 +1425,14 @@ void wsCmdEvent(WStype_t type, uint8_t* payload, size_t length) {
     case WStype_CONNECTED:
       wsCmdConnected = true;
       Serial.println("[WS Cmd] Connesso.");
+      if (wsAudioConnected) display.setStartupPhase(STARTUP_READY);
       enqueueCmdMessage("{\"type\":\"hello\",\"device\":\"robot-esp32s3\",\"version\":\"1.0\"}");
       break;
 
     case WStype_DISCONNECTED:
       wsCmdConnected = false;
       Serial.println("[WS Cmd] Disconnesso.");
+      display.setStartupPhase(STARTUP_SERVER);
       break;
 
     case WStype_TEXT: {
@@ -1793,14 +1818,8 @@ void handleCommand(const char* json) {
     setState(PLAYING_MUSIC);
     userLedOverride = false;
 
-    // Mostra un'icona musicale sul display
-    xSemaphoreTake(display.mutex, portMAX_DELAY);
-    display.state.mode = DMODE_ICON;
-    display.state.iconId = 3; // Supponendo che 3 sia l'icona della musica
     const char* title = doc["params"]["title"] | "Musica";
-    strncpy(display.state.iconText, title, sizeof(display.state.iconText) - 1);
-    display.state.customModeUntilMs = millis() + 60000; // Max 60s
-    xSemaphoreGive(display.mutex);
+    display.showMusic(title);
   }
 
   // ── music_stop ────────────────────────────────────────────────────────────

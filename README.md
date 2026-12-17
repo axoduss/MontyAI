@@ -32,7 +32,7 @@ A conversational robot based on ESP32-S3 with voice control, animated eye displa
 - **Microcontroller**: ESP32-S3 N16R8
 - **Microphone**: INMP441 (I2S)
 - **Speaker**: MAX98357A (I2S)
-- **LED**: NeoPixel WS2812
+- **LED**: 20 NeoPixel WS2812 in catena (4 attuali + 2 gruppi frontali da 8)
 - **Display**: SS1306
 - **Sensors**: BMP280, MPU6500, HC-SR04 (I2C)
 - **Motors**: 2x DRV8871(PWM)

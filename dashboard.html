@@ -143,10 +143,17 @@
   /* LED strip visualizer */
   .led-strip {
     display: flex;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 7px;
     margin-top: 8px;
     justify-content: center;
+    max-width: 260px;
   }
+
+  .led-strip .led-dot { width: 14px; height: 14px; }
+  .led-strip .led-dot::after { top: 2px; left: 3px; width: 5px; height: 3px; }
+  .led-groups { display:flex; flex-direction:column; align-items:center; gap:5px; }
+  .led-zone-label { font-family:var(--mono); font-size:8px; color:var(--text-dim); letter-spacing:1px; }
 
   .led-dot {
     width: 28px; height: 28px;
@@ -927,12 +934,17 @@
 
     <!-- LED strip -->
     <div>
-      <div style="font-family:var(--mono);font-size:10px;color:var(--text-dim);text-align:center;margin-bottom:8px;letter-spacing:2px;">WS2812 × 4</div>
-      <div class="led-strip" id="led-strip">
-        <div class="led-dot" id="led0"></div>
-        <div class="led-dot" id="led1"></div>
-        <div class="led-dot" id="led2"></div>
-        <div class="led-dot" id="led3"></div>
+      <div style="font-family:var(--mono);font-size:10px;color:var(--text-dim);text-align:center;margin-bottom:8px;letter-spacing:2px;">WS2812 × 20 · ORDINE CATENA</div>
+      <div class="led-groups">
+       <div><div class="led-zone-label">ATTUALI · 0–3</div><div class="led-strip">
+        <div class="led-dot" id="led0"></div><div class="led-dot" id="led1"></div><div class="led-dot" id="led2"></div><div class="led-dot" id="led3"></div>
+       </div></div>
+       <div><div class="led-zone-label">FRONTE SINISTRO · 4–11</div><div class="led-strip">
+        <div class="led-dot" id="led4"></div><div class="led-dot" id="led5"></div><div class="led-dot" id="led6"></div><div class="led-dot" id="led7"></div><div class="led-dot" id="led8"></div><div class="led-dot" id="led9"></div><div class="led-dot" id="led10"></div><div class="led-dot" id="led11"></div>
+       </div></div>
+       <div><div class="led-zone-label">FRONTE DESTRO · 12–19</div><div class="led-strip">
+        <div class="led-dot" id="led12"></div><div class="led-dot" id="led13"></div><div class="led-dot" id="led14"></div><div class="led-dot" id="led15"></div><div class="led-dot" id="led16"></div><div class="led-dot" id="led17"></div><div class="led-dot" id="led18"></div><div class="led-dot" id="led19"></div>
+       </div></div>
       </div>
     </div>
 
@@ -1598,12 +1610,12 @@ function updateState(state) {
 
 function updateLed(color) {
   if (!color) return;
-  updateLeds(Array.from({ length: 4 }, () => ({ r: color.r || 0, g: color.g || 0, b: color.b || 0 })));
+  updateLeds(Array.from({ length: 20 }, () => ({ r: color.r || 0, g: color.g || 0, b: color.b || 0 })));
 }
 
 function updateLeds(leds, brightness = 255) {
   if (!Array.isArray(leds)) return;
-  const colors = Array.from({ length: 4 }, (_, i) => {
+  const colors = Array.from({ length: 20 }, (_, i) => {
     const c = leds[i] || { r: 0, g: 0, b: 0 };
     return { r: Number(c.r) || 0, g: Number(c.g) || 0, b: Number(c.b) || 0 };
   });
@@ -2556,9 +2568,9 @@ async function motorPreset(name) {
 		  const baseHue = (cycle * 60 + f * hueSpeed) % 360;
 		  const colors = [];
 		  
-		  // Genera 4 colori con offset di 90° tra un LED e l'altro
-		  for (let led = 0; led < 4; led++) {
-			const hue = (baseHue + led * 90) % 360;
+      // Arcobaleno continuo lungo tutti i LED della catena.
+      for (let led = 0; led < 20; led++) {
+        const hue = (baseHue + led * 18) % 360;
 			colors.push(hsvToRgb(hue, 100, 100)); // saturazione/valore al 100%
 		  }
 		  
@@ -2718,9 +2730,9 @@ function hsvToRgb(h, s = 100, v = 100) {
   };
 }
 
-// ─── Invia colori a tutti i 4 LED (con indice) ─────────────────────
+// ─── Invia colori ai 20 LED (con indice) ───────────────────────────
 async function setLedStripColors(colors) {
-  // colors = array di 4 oggetti {r, g, b}
+  // colors = array di 20 oggetti {r, g, b}
   const promises = colors.map((c, i) => 
     sendManualCmd({ cmd: 'set_led', params: { ...c, led: i } })
   );
