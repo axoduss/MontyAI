@@ -143,6 +143,7 @@ class RobotState:
         self.current_emotion = "neutral"          
         self.display_mode = "eyes"         
         self.last_sensor_data: dict = {}   # ultimo report sensori
+        self.last_diagnostic: dict = {}
         self.last_sensor_broadcast: float = 0  # timestamp ultimo broadcast sensori
         self.last_sensor_received_at: Optional[float] = None
         self.twin_state: dict = {}
@@ -1354,6 +1355,10 @@ async def ws_cmd(ws: WebSocket):
                     if not robot.startup_greeting_started:
                         robot.startup_greeting_started = True
                         asyncio.create_task(speak_startup_greeting())
+
+                elif data.get("event") == "diagnostic_report":
+                    robot.last_diagnostic = data
+                    robot.log_event("diagnostic_report", data)
                     
                 # ACK comandi
                 elif data.get("ack"):
@@ -1458,6 +1463,8 @@ async def ws_cmd(ws: WebSocket):
                 elif data.get("event") == "sensor_data":
                     # Dati periodici — broadcast alla dashboard, no reazione LLM
                     robot.last_sensor_data = data  # salva per consultazione
+                    if "yaw" in data:
+                        robot.us_yaw = data["yaw"]
                     robot.last_sensor_received_at = time.time()
                     now = time.time()
                     if now - robot.last_sensor_broadcast >= 0.5:
@@ -1536,20 +1543,25 @@ async def ws_cmd(ws: WebSocket):
                     robot.us_obstacle = data.get("obstacle", False)
                     robot.us_mode = data.get("mode", "monitor")
                     robot.us_scanning = data.get("scanning", False)
-                    robot.us_yaw = data.get("yaw", 0.0)
+                    # I report ultrasonici periodici possono non includere lo yaw.
+                    # In quel caso conserva l'ultimo valore ricevuto dai sensori.
+                    if "yaw" in data:
+                        robot.us_yaw = data["yaw"]
                     
                     # Broadcast alla dashboard (throttled a 500ms)
                     now = time.time()
                     if now - robot.last_us_broadcast >= 0.5:
                         robot.last_us_broadcast = now
-                        robot.log_event("us_data", {
+                        us_payload = {
                             "distance_cm": robot.us_distance,
                             "raw_cm": robot.us_raw_distance,
                             "obstacle": robot.us_obstacle,
                             "mode": robot.us_mode,
                             "scanning": robot.us_scanning,
-                            "yaw": robot.us_yaw,
-                        })
+                        }
+                        if "yaw" in data:
+                            us_payload["yaw"] = robot.us_yaw
+                        robot.log_event("us_data", us_payload)
 
                 elif data.get("event") == "us_anticollision":
                     dist = data.get("distance_cm", 0)
@@ -1651,6 +1663,7 @@ async def ws_dashboard(ws: WebSocket):
                 if robot.twin_state_updated_at else None
             ),
             "sensor_data": robot.last_sensor_data,
+            "diagnostic": robot.last_diagnostic,
             "sensor_data_updated_at": (
                 datetime.fromtimestamp(robot.last_sensor_received_at).isoformat()
                 if robot.last_sensor_received_at else None
@@ -1688,6 +1701,17 @@ async def ws_dashboard(ws: WebSocket):
                 if data.get("type") == "manual_command":
                     cmd_obj = data.get("cmd_obj", {})                 
                     await execute_command(cmd_obj)
+
+                elif data.get("type") == "run_diagnostics":
+                    sent = await safe_send_cmd(json.dumps({"cmd": "run_diagnostics", "params": {}}))
+                    if not sent:
+                        report = {
+                            "event": "diagnostic_report", "ok": False,
+                            "bmp280": False, "imu": False, "ultrasonic": False,
+                            "microphone": False, "error": "ESP32 non connesso"
+                        }
+                        robot.last_diagnostic = report
+                        robot.log_event("diagnostic_report", report)
 
                 # Dashboard può inviare testo direttamente (bypass STT)
                 elif data.get("type") == "text_input":

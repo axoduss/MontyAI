@@ -258,6 +258,13 @@ SemaphoreHandle_t usMutex;
 
 // Heading (yaw) integrato dal giroscopio — aggiornato nel task sensori
 volatile float imuYawDeg = 0.0f;
+// Stati hardware usati dall'autodiagnostica (inizializzazione + letture valide).
+volatile bool diagBmpInitOk = false, diagImuInitOk = false, diagUsInitOk = false;
+volatile bool diagMicInitOk = false, diagDisplayInitOk = false;
+volatile bool diagBootPending = true;
+volatile uint32_t diagLastMicSampleMs = 0, diagLastImuSampleMs = 0, diagLastBmpSampleMs = 0;
+volatile uint32_t diagLastUsSampleMs = 0;
+volatile float diagMicRms = 0.0f;
 
 
 // ─── TTS con struct che include lunghezza ──────────────────────
@@ -479,6 +486,7 @@ void taskMotorWatchdog(void* param);
 void taskBumperMonitor(void* param);
 void taskDisplay(void* param);
 void taskUltrasonic(void* param);
+void runDiagnostics();
 void sendRobotTwinState();
 
 void handleCommand(const char* json);
@@ -533,8 +541,10 @@ void setup() {
 
   // Avvia il display prima delle connessioni, così la schermata di boot è visibile.
   if (!display.begin()) {
+    diagDisplayInitOk = false;
     Serial.println("[SETUP] ERRORE: Display non trovato!");
   } else {
+    diagDisplayInitOk = true;
     display.showStartup();
     xTaskCreatePinnedToCore(taskDisplay, "DispTask", 8192, NULL, 2, &taskDisplayHandle, 0);
   }
@@ -579,7 +589,6 @@ void setup() {
   xTaskCreatePinnedToCore(taskSensors, "SensTask", 4096, NULL, 2, &taskSensorsHandle, 0);
   xTaskCreatePinnedToCore(taskUltrasonic, "USTask", 8192, NULL, 5, &taskUltrasonicHandle, 0);
 
-
   setLedColor(0, 5, 0); // verde: pronto
   delay(2000);
   Serial.println("[ROBOT] Pronto.");
@@ -590,6 +599,14 @@ void loop() {
   wsAudio.loop();
   wsCmd.loop();
   ArduinoOTA.handle();
+
+  // Avvia il report automatico solo dopo aver ricevuto campioni reali da tutti
+  // i task; così un Wi-Fi/server lento non produce un falso ERRORE al boot.
+  if (diagBootPending && diagLastMicSampleMs && diagLastImuSampleMs &&
+      diagLastBmpSampleMs && diagLastUsSampleMs) {
+    diagBootPending = false;
+    runDiagnostics();
+  }
 
   // Invia audio dalla coda (thread-safe)
   // wsAudio.sendBIN() viene chiamato SOLO qui, nello stesso contesto di wsAudio.loop()
@@ -692,10 +709,11 @@ void setupI2S_Mic() {
     .data_out_num = I2S_PIN_NO_CHANGE,
     .data_in_num  = I2S_MIC_SD
   };
-  i2s_driver_install(I2S_MIC_PORT, &cfg, 0, NULL);
-  i2s_set_pin(I2S_MIC_PORT, &pins);
+  esp_err_t installErr = i2s_driver_install(I2S_MIC_PORT, &cfg, 0, NULL);
+  esp_err_t pinErr = (installErr == ESP_OK) ? i2s_set_pin(I2S_MIC_PORT, &pins) : installErr;
+  diagMicInitOk = (installErr == ESP_OK && pinErr == ESP_OK);
   i2s_zero_dma_buffer(I2S_MIC_PORT);
-  Serial.println("[I2S] Microfono pronto.");
+  Serial.printf("[I2S] Microfono %s.\n", diagMicInitOk ? "pronto" : "ERRORE init");
 }
 
 // ─── I2S SPEAKER ─────────────────────────────────────────────────────────────
@@ -891,8 +909,10 @@ void setupUltrasonic() {
   uint8_t err = Wire1_US.endTransmission();
   
   if (err == 0) {
+    diagUsInitOk = true;
     Serial.println("[US] RCWL-9620 trovato su I2C bus 1 (0x57, 100kHz).");
   } else {
+    diagUsInitOk = false;
     Serial.printf("[US] WARN: sensore US non risponde (err=%d).\n", err);
   }
   
@@ -1313,6 +1333,7 @@ void taskUltrasonic(void* param) {
       lastReadMs = now;
       
       float rawDist = usReadDistanceCm();
+      diagLastUsSampleMs = now;
       
       // Filtraggio: media mobile sulle letture valide
       float filteredDist = rawDist;
@@ -1546,6 +1567,7 @@ void handleCommand(const char* json) {
 
   const char* cmd = doc["cmd"];
   if (!cmd) return;
+  if (strcmp(cmd, "run_diagnostics") == 0) { runDiagnostics(); return; }
 
   // ══════════════════════════════════════════════════════════════════════════
   // LED
@@ -2176,6 +2198,8 @@ void taskMic(void* param) {
     }
 
     int16_t rms = computeRMS(pcmBuf, samplesRead);
+    diagMicRms = rms;
+    diagLastMicSampleMs = millis();
 
     if (rms > VAD_THRESHOLD) {
       lastVoiceMs = millis();
@@ -2605,8 +2629,10 @@ void setupSensors() {
 
   // Inizializza BMP280
   if (!bmp.begin(BMP280_ADDR)) {
+    diagBmpInitOk = false;
     Serial.println("[SENS] ERRORE: BMP280 non trovato!");
   } else {
+    diagBmpInitOk = true;
     bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
                     Adafruit_BMP280::SAMPLING_X2,
                     Adafruit_BMP280::SAMPLING_X16,
@@ -2617,8 +2643,10 @@ void setupSensors() {
 
   // Inizializza MPU6500
   if (!mpu.init()) {
+    diagImuInitOk = false;
     Serial.println("[SENS] ERRORE: MPU6500 non trovato!");
   } else {
+    diagImuInitOk = true;
     Serial.println("[SENS] MPU6500 pronto. Calibrazione...");
     
     // Configura range per migliore sensibilità ai tap
@@ -2633,6 +2661,45 @@ void setupSensors() {
   
   // Inizializza stato
   memset((void*)&sensorState, 0, sizeof(SensorState));
+}
+
+// Test non invasivo basato su inizializzazione, freschezza e plausibilità
+// delle letture; gli ultrasuoni devono avere un eco valido (2-400 cm).
+void runDiagnostics() {
+  uint32_t now = millis();
+  float temp = NAN, pressure = NAN, ax = NAN, ay = NAN, az = NAN;
+  bool bmpOk = diagBmpInitOk && diagLastBmpSampleMs && (now - diagLastBmpSampleMs < 5000);
+  bool imuOk = diagImuInitOk && diagLastImuSampleMs && (now - diagLastImuSampleMs < 1000);
+  if (sensorMutex && xSemaphoreTake(sensorMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    temp = sensorState.temperature; pressure = sensorState.pressure;
+    ax = sensorState.accelX; ay = sensorState.accelY; az = sensorState.accelZ;
+    xSemaphoreGive(sensorMutex);
+  }
+  bmpOk = bmpOk && isfinite(temp) && temp > -40 && temp < 85 && isfinite(pressure) && pressure > 300 && pressure < 1100;
+  float accelMag = sqrtf(ax * ax + ay * ay + az * az);
+  imuOk = imuOk && isfinite(accelMag) && accelMag > 0.2f && accelMag < 4.5f;
+  float distance = -1.0f;
+  bool usFresh = false;
+  if (usMutex && xSemaphoreTake(usMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    distance = usState.distanceCm;
+    xSemaphoreGive(usMutex);
+    usFresh = diagLastUsSampleMs && (now - diagLastUsSampleMs < 2000);
+  }
+  bool usOk = diagUsInitOk && usFresh && distance >= 2.0f && distance <= US_MAX_DISTANCE_CM;
+  bool micOk = diagMicInitOk && diagLastMicSampleMs && (now - diagLastMicSampleMs < 2000)
+               && isfinite(diagMicRms) && diagMicRms >= 0 && diagMicRms < 32767;
+  bool allOk = bmpOk && imuOk && usOk && micOk;
+  float safeTemp = isfinite(temp) ? temp : -999.0f;
+  float safePressure = isfinite(pressure) ? pressure : -1.0f;
+  float safeAccel = isfinite(accelMag) ? accelMag : -1.0f;
+  float safeMicRms = isfinite(diagMicRms) ? (float)diagMicRms : -1.0f;
+  char report[256];
+  snprintf(report, sizeof(report),
+    "{\"event\":\"diagnostic_report\",\"ok\":%s,\"bmp280\":%s,\"imu\":%s,\"ultrasonic\":%s,\"microphone\":%s,\"temp\":%.1f,\"pressure\":%.1f,\"accel_g\":%.2f,\"distance_cm\":%.1f,\"mic_rms\":%.0f}",
+    allOk ? "true" : "false", bmpOk ? "true" : "false", imuOk ? "true" : "false",
+    usOk ? "true" : "false", micOk ? "true" : "false", safeTemp, safePressure, safeAccel, distance, safeMicRms);
+  Serial.printf("[DIAG] %s\n", report);
+  enqueueCmdMessage(report);
 }
 
 // ─── TASK: LETTURA SENSORI ───────────────────────────────────────────────────
@@ -2683,6 +2750,7 @@ void taskSensors(void* param) {
       float gx = gyr.x;
       float gy = gyr.y;
       float gz = gyr.z;
+      diagLastImuSampleMs = now;
 
       // ── INTEGRAZIONE YAW (per scansione 360°) ─────────────────────────
       // Integra il giroscopio Z per ottenere l'heading approssimato
@@ -2857,6 +2925,7 @@ void taskSensors(void* param) {
         // Lettura BMP280 (lenta, 1Hz è sufficiente)
         float temp = bmp.readTemperature() + TEMP_OFFSET;
         float press = bmp.readPressure() / 100.0F; 
+        if (isfinite(temp) && isfinite(press)) diagLastBmpSampleMs = now;
 
         xSemaphoreTake(sensorMutex, portMAX_DELAY);
         sensorState.temperature = temp;

@@ -873,6 +873,11 @@
       <span class="status-val" id="st-esp-cmd">—</span>
     </div>
     <div class="status-row">
+      <span class="status-key">DIAGNOSTICA</span>
+      <span class="status-val" id="st-diagnostic">IN ATTESA</span>
+    </div>
+    <button class="btn" style="width:100%;margin:8px 0" onclick="requestDiagnostics()">Esegui diagnostica</button>
+    <div class="status-row">
       <span class="status-key">DASHBOARD WS</span>
       <span class="status-val" id="st-ws">—</span>
     </div>
@@ -1303,6 +1308,7 @@
 <script>
 // ─── STATO ───────────────────────────────────────────
 let ws = null;
+let diagnosticTimeout = null;
 let currentLed = { r: 0, g: 0, b: 0 };
 let lastRobotStateAt = 0;
 let lastSensorAt = 0;
@@ -1445,6 +1451,7 @@ function handleMessage(data) {
     setDotState('dot-cmd',   data.esp32_cmd);
     document.getElementById('st-esp-audio').textContent = data.esp32_audio ? 'OK' : '—';
     document.getElementById('st-esp-cmd').textContent   = data.esp32_cmd   ? 'OK' : '—';
+    if (data.diagnostic && Object.keys(data.diagnostic).length) updateDiagnostic(data.diagnostic);
 	// Inizializza dati ultrasuoni
     if (data.ultrasonic) {
       usDistance = data.ultrasonic.distance_cm || -1;
@@ -1508,6 +1515,14 @@ function handleMessage(data) {
     lastSensorAt = Date.parse(data.ts || '') || Date.now();
     updateSensorDisplay(data);
     return; // non loggare (troppo frequente)
+  }
+  if (type === 'diagnostic_report') {
+    if (diagnosticTimeout) clearTimeout(diagnosticTimeout);
+    diagnosticTimeout = null;
+    updateDiagnostic(data);
+    const failed = ['bmp280','imu','ultrasonic','microphone'].filter(k => !data[k]);
+    log('diagnostic_report', data.error || (data.ok ? 'Tutti i sensori OK' : 'Errore: ' + failed.join(', ')));
+    return;
   }
   if (type === 'tap_detected') {
     handleTapEvent(data);
@@ -2006,7 +2021,9 @@ function updateYawCompass(yaw) {
   }
   const yawVal = document.getElementById('us-yaw-val');
   if (yawVal) {
-    yawVal.textContent = yaw.toFixed(0) + '°';
+    // Arrotondando 359.x si ottiene 360, che è la stessa direzione di 0°.
+    const displayYaw = ((Math.round(yaw) % 360) + 360) % 360;
+    yawVal.textContent = displayYaw + '°';
   }
 }
 
@@ -2712,6 +2729,32 @@ function sendManualCmd(cmd_obj) {
   }
   ws.send(JSON.stringify({ type: 'manual_command', cmd_obj }));
   log('manual_cmd', `${cmd_obj.cmd} ${JSON.stringify(cmd_obj.params)}`);
+}
+
+function requestDiagnostics() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    log('error', 'Non connesso al server!');
+    return;
+  }
+  document.getElementById('st-diagnostic').textContent = 'IN CORSO';
+  ws.send(JSON.stringify({ type: 'run_diagnostics' }));
+  if (diagnosticTimeout) clearTimeout(diagnosticTimeout);
+  diagnosticTimeout = setTimeout(() => {
+    document.getElementById('st-diagnostic').textContent = 'NESSUNA RISPOSTA';
+    document.getElementById('st-diagnostic').style.color = 'var(--accent2)';
+    log('diagnostic_report', 'Nessuna risposta dal firmware: controlla la connessione o aggiorna il firmware ESP32.');
+    diagnosticTimeout = null;
+  }, 10000);
+}
+
+function updateDiagnostic(data) {
+  if (diagnosticTimeout) clearTimeout(diagnosticTimeout);
+  diagnosticTimeout = null;
+  const flag = document.getElementById('st-diagnostic');
+  if (!flag) return;
+  flag.textContent = data.ok ? 'OK' : 'ERRORE';
+  flag.style.color = data.ok ? 'var(--accent3)' : 'var(--accent2)';
+  flag.title = `BMP280 ${data.bmp280 ? 'OK' : 'KO'} · IMU ${data.imu ? 'OK' : 'KO'} · Ultrasuoni ${data.ultrasonic ? 'OK' : 'KO'} · Microfono ${data.microphone ? 'OK' : 'KO'}`;
 }
 
 // ─── LOG ──────────────────────────────────────────────
