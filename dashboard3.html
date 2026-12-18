@@ -499,14 +499,18 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
           <div class="card-title">🖥️ Display OLED</div>
           <div class="sub">Espressioni</div>
           <div class="pill-grid">
-            <button class="btn" onclick="sendDisplayCmd('neutral')">😊 Neutro</button>
-            <button class="btn" onclick="sendDisplayCmd('happy')">😄 Felice</button>
-            <button class="btn" onclick="sendDisplayCmd('excited')">🤩 Eccitato</button>
-            <button class="btn" onclick="sendDisplayCmd('sleepy')">😴 Dormendo</button>
-            <button class="btn" onclick="sendDisplayCmd('wink')">👀 Occhiolino</button>
-            <button class="btn" onclick="sendDisplayCmd('thinking')">💭 Pensando</button>
-            <button class="btn" onclick="sendDisplayCmd('love')">❤️ Amore</button>
-            <button class="btn" onclick="sendDisplayCmd('confused')">🤔 Confuso</button>
+			<button class="btn" onclick="sendDisplayCmd('neutral')">😊 Neutro</button>
+			<button class="btn" onclick="sendDisplayCmd('happy')">😄 Felice</button>
+			<button class="btn" onclick="sendDisplayCmd('sad')">😢 Triste</button>
+			<button class="btn" onclick="sendDisplayCmd('angry')">😠 Arrabbiato</button>
+			<button class="btn" onclick="sendDisplayCmd('surprised')">😲 Sorpreso</button>
+			<button class="btn" onclick="sendDisplayCmd('excited')">🤩 Eccitato</button>
+			<button class="btn" onclick="sendDisplayCmd('sleepy')">😴 Dormendo</button>
+			<button class="btn" onclick="sendDisplayCmd('wink')">😉 Occhiolino</button>
+			<button class="btn" onclick="sendDisplayCmd('thinking')">💭 Pensando</button>
+			<button class="btn" onclick="sendDisplayCmd('skeptical')">🤨 Scettico</button>
+			<button class="btn" onclick="sendDisplayCmd('love')">❤️ Amore</button>
+			<button class="btn" onclick="sendDisplayCmd('confused')">🤔 Confuso</button>
           </div>
           <div class="sub">Testo</div>
           <div class="text-cmd-row">
@@ -623,6 +627,9 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
             <div class="status-row"><span class="status-key">Telemetria</span><span class="status-val" id="st-telemetry-age">IN ATTESA</span></div>
             <div class="status-row"><span class="status-key">Sensori</span><span class="status-val" id="st-sensor-age">IN ATTESA</span></div>
             <div class="status-row"><span class="status-key">Wi-Fi / RSSI</span><span class="status-val" id="st-wifi-rssi">-</span></div>
+			<div class="status-row"><span class="status-key">CPU (core0 / core1)</span><span class="status-val" id="st-cpu">-</span></div>
+			<div class="status-row"><span class="status-key">RAM interna</span><span class="status-val" id="st-ram">-</span></div>
+			<div class="status-row"><span class="status-key">PSRAM</span><span class="status-val" id="st-psram">-</span></div>
             <div class="status-row"><span class="status-key">Uptime</span><span class="status-val" id="st-uptime">-</span></div>
             <div class="status-row"><span class="status-key">Diagnostica</span><span class="status-val" id="st-diagnostic">IN ATTESA</span></div>
           </div>
@@ -1007,6 +1014,39 @@ function updateLeds(leds, brightness = 255) {
   document.getElementById('st-led-val').textContent = `${activeCount}/20 accesi`;
 }
 
+function updateSysStats(sys) {
+  const kb = b => (Number(b) / 1024).toFixed(0) + ' KB';
+  const color = (el, pct) => {
+    el.style.color = pct > 85 ? 'var(--accent2)' : pct > 65 ? 'var(--warn)' : 'var(--accent3)';
+  };
+
+  const cpuEl = document.getElementById('st-cpu');
+  const c0 = Number(sys.cpu0), c1 = Number(sys.cpu1);
+  if (c0 >= 0 && c1 >= 0) {
+    cpuEl.textContent = `${c0.toFixed(0)}% / ${c1.toFixed(0)}%`;
+    color(cpuEl, Math.max(c0, c1));
+  } else {
+    cpuEl.textContent = 'N/D';
+  }
+
+  if (sys.ram_total) {
+    const used = sys.ram_total - sys.ram_free;
+    const pct = used / sys.ram_total * 100;
+    const el = document.getElementById('st-ram');
+    el.textContent = `${pct.toFixed(0)}% · libera ${kb(sys.ram_free)} · min ${kb(sys.ram_min)}`;
+    el.title = `Blocco max: ${kb(sys.ram_largest)} su ${kb(sys.ram_total)}`;
+    color(el, pct);
+  }
+
+  if (sys.psram_total) {
+    const pct = (sys.psram_total - sys.psram_free) / sys.psram_total * 100;
+    const el = document.getElementById('st-psram');
+    el.textContent = `${pct.toFixed(0)}% · libera ${kb(sys.psram_free)}`;
+    color(el, pct);
+  }
+}
+
+
 function renderRobotState(snapshot, receivedAt) {
   if (!snapshot || typeof snapshot !== 'object') return;
   if (snapshot.state) updateState(snapshot.state);
@@ -1035,6 +1075,7 @@ function renderRobotState(snapshot, receivedAt) {
     setEl('st-wifi-rssi', 'OFFLINE');
   }
   if (snapshot.uptime_ms !== undefined) setEl('st-uptime', formatUptime(snapshot.uptime_ms));
+  if (snapshot.sys) updateSysStats(snapshot.sys);
   lastRobotStateAt = Date.parse(receivedAt || snapshot.updated_at || '') || Date.now();
 }
 

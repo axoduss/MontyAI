@@ -12,6 +12,7 @@
 
 #include "credentials.h"
 #include "display_eyes.h"
+#include "esp_heap_caps.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
@@ -22,6 +23,7 @@
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BMP280.h>
 #include <MPU6500_WE.h> 
+
 
 // ─── CONFIG WIFI ─────────────────────────────────────────────────────────────
 const char* wifi_ssid     = WIFI_SSID;
@@ -539,6 +541,15 @@ void setup() {
   setupSensors();    // Wire.begin(17, 18) — bus 0, 400kHz
   setupUltrasonic(); // Wire1_US.begin(9, 10) — bus 1, 100kHz
 
+
+  #if (configUSE_TRACE_FACILITY == 1) && (configGENERATE_RUN_TIME_STATS == 1)
+    Serial.println("[SYS] Statistiche CPU disponibili.");
+  #else
+    Serial.println("[SYS] Statistiche CPU NON disponibili: cpu0/cpu1 = -1.");
+  #endif
+
+
+
   // Avvia il display prima delle connessioni, così la schermata di boot è visibile.
   if (!display.begin()) {
     diagDisplayInitOk = false;
@@ -822,6 +833,51 @@ const char* lookDirectionName(LookDirection direction) {
   }
 }
 
+
+// ─── STATISTICHE SISTEMA (CPU / RAM) ─────────────────────────────────────────
+#ifndef configRUN_TIME_COUNTER_TYPE
+#define configRUN_TIME_COUNTER_TYPE uint32_t
+#endif
+#define CPU_STATS_MAX_TASKS 32   // ~22 task attivi (9 tuoi + sistema/WiFi), margine ok
+
+static int cpuLoadPct[2] = {-1, -1};   // -1 = non disponibile → "N/D" in dashboard
+
+// Chiamata ogni ~1 s da sendRobotTwinState(): calcola il carico per core
+// come complemento del tempo passato nei task IDLE0 / IDLE1.
+void sampleCpuLoad() {
+#if (configUSE_TRACE_FACILITY == 1) && (configGENERATE_RUN_TIME_STATS == 1)
+  static TaskStatus_t tasks[CPU_STATS_MAX_TASKS];       // static: fuori dallo stack di SensTask
+  static configRUN_TIME_COUNTER_TYPE prevTotal = 0;
+  static configRUN_TIME_COUNTER_TYPE prevIdle[2] = {0, 0};
+
+  configRUN_TIME_COUNTER_TYPE total = 0;
+  configRUN_TIME_COUNTER_TYPE idle[2] = {0, 0};
+
+  UBaseType_t n = uxTaskGetSystemState(tasks, CPU_STATS_MAX_TASKS, &total);
+  if (n == 0) return;   // array troppo piccolo: aumenta CPU_STATS_MAX_TASKS
+
+  for (UBaseType_t i = 0; i < n; i++) {
+    const char* name = tasks[i].pcTaskName;
+    if (strncmp(name, "IDLE", 4) == 0) {
+      int core = (name[strlen(name) - 1] == '1') ? 1 : 0;   // "IDLE0" / "IDLE1"
+      idle[core] += tasks[i].ulRunTimeCounter;
+    }
+  }
+
+  configRUN_TIME_COUNTER_TYPE dTotal = total - prevTotal;   // unsigned: gestisce l'overflow
+  if (prevTotal != 0 && dTotal > 0) {
+    for (int c = 0; c < 2; c++) {
+      float idleFrac = (float)(idle[c] - prevIdle[c]) / (float)dTotal;
+      cpuLoadPct[c] = (int)roundf(constrain(100.0f * (1.0f - idleFrac), 0.0f, 100.0f));
+    }
+  }
+  prevTotal = total;
+  prevIdle[0] = idle[0];
+  prevIdle[1] = idle[1];
+#endif
+}
+
+
 void sendRobotTwinState() {
   if (!wsCmdConnected) return;
 
@@ -832,6 +888,18 @@ void sendRobotTwinState() {
   doc["wifi_rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   doc["led_brightness"] = strip.getBrightness();
   doc["state"] = robotStateName(getState());
+
+  sampleCpuLoad();
+  JsonObject sys = doc["sys"].to<JsonObject>();
+  sys["cpu0"]        = cpuLoadPct[0];
+  sys["cpu1"]        = cpuLoadPct[1];
+  sys["ram_total"]   = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+  sys["ram_free"]    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  sys["ram_min"]     = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  sys["ram_largest"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  sys["psram_total"] = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+  sys["psram_free"]  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
 
   JsonArray leds = doc["leds"].to<JsonArray>();
   for (uint8_t i = 0; i < NEOPIXEL_COUNT; i++) {
@@ -871,10 +939,13 @@ void sendRobotTwinState() {
   // Display text can contain four full lines; keep the buffer out of the
   // 4 KB sensor-task stack to avoid a task stack overflow.
   static char payload[1536];
-  const size_t length = serializeJson(doc, payload, sizeof(payload));
-  if (length > 0 && length < sizeof(payload)) {
-    enqueueCmdTelemetry(payload, length);
+  const size_t needed = measureJson(doc);
+  if (needed >= sizeof(payload)) {
+    Serial.printf("[TWIN] Snapshot troppo grande (%u byte), scartato.\n", (unsigned)needed);
+    return;
   }
+  const size_t length = serializeJson(doc, payload, sizeof(payload));
+  enqueueCmdTelemetry(payload, length);
 }
 
 

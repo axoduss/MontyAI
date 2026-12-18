@@ -457,8 +457,8 @@ private:
       case EXP_SURPRISED:
         tLeftOpen = 1.3f;
         tRightOpen = 1.3f;
-        tLeftBrowH = -5.0f;
-        tRightBrowH = -5.0f;
+        tLeftBrowH = -1.0f;
+        tRightBrowH = -1.0f;
         break;
         
       case EXP_SLEEPY:
