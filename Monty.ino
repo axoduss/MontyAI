@@ -277,6 +277,9 @@ struct UltrasonicState {
 };
 
 volatile UltrasonicState usState = {};
+// Yaw sign for a physical right turn depends on IMU mounting.
+static volatile int usRightYawSign = 0;
+static const char* usScanStopReason = "scan_interrupted";
 SemaphoreHandle_t usMutex;
 
 // Heading (yaw) integrato dal giroscopio — aggiornato nel task sensori
@@ -1373,6 +1376,8 @@ void usScan360() {
   float startYaw = imuYawDeg;
   
   bool cancelled = false;
+  const char* stopReason = "scan_interrupted";
+  usRightYawSign = 0;
   for (int step = 0; step < totalSteps; step++) {
     xSemaphoreTake(usMutex, portMAX_DELAY);
     cancelled = usState.scanCancelRequested;
@@ -1407,26 +1412,38 @@ void usScan360() {
 
       // Attendi di aver percorso US_SCAN_STEP_DEG gradi (con timeout)
       uint32_t rotStart = millis();
+      bool reached = false;
       while (millis() - rotStart < 2000) {   // max 2s per step
           xSemaphoreTake(usMutex, portMAX_DELAY);
           cancelled = usState.scanCancelRequested || !wsCmdConnected;
           xSemaphoreGive(usMutex);
-          if (cancelled) break;
-          // Quanto abbiamo ruotato dall'inizio dello step (sempre verso destra)
+          if (cancelled) {
+              if (!wsCmdConnected) stopReason = "connection_lost";
+              break;
+          }
           float travelled = imuYawDeg - yawAtStepStart;
-          // Gestione del wrap: girando a destra lo yaw cresce; se "scende"
-          // significa che ha attraversato il punto 360°→0°
           while (travelled < -180.0f) travelled += 360.0f;
           while (travelled > 180.0f) travelled -= 360.0f;
-
-          // Uscita quando ha percorso lo step 
-          if (travelled >= (US_SCAN_STEP_DEG)) {
+          if (fabsf(travelled) >= US_SCAN_STEP_DEG) {
+              int sign = travelled > 0 ? 1 : -1;
+              if (usRightYawSign == 0) usRightYawSign = sign;
+              if (sign != usRightYawSign) {
+                  cancelled = true;
+                  stopReason = "yaw_inconsistent";
+              } else {
+                  reached = true;
+              }
               break;
           }
           vTaskDelay(pdMS_TO_TICKS(10));
       }
       motorStop();
-      if (millis() - rotStart >= 2000) cancelled = true;
+      if (!reached && !cancelled) {
+        cancelled = true;
+        stopReason = "rotation_timeout";
+        Serial.printf("[US-SCAN] Rotation timeout at step %d, yaw %.1f -> %.1f\n",
+                      step, yawAtStepStart, (float)imuYawDeg);
+      }
       if (cancelled) break;
       vTaskDelay(pdMS_TO_TICKS(US_SCAN_SETTLE_MS));
     }
@@ -1491,6 +1508,7 @@ void usScan360() {
   usState.scanInProgress = false;
   usState.scanCancelRequested = false;
   usState.scanComplete = !cancelled;
+  usScanStopReason = cancelled ? stopReason : "none";
   xSemaphoreGive(usMutex);
 
   if (cancelled) {

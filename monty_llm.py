@@ -18,6 +18,7 @@ DURATION = integer("Durata in millisecondi", 1, 60000)
 LINES = {f"line{i}": field("string", f"Riga {i}", maxLength=31) for i in range(1, 5)}
 MOTION = {"speed": integer("Velocità", 0, 255),
           "duration_ms": integer("Durata in millisecondi", 1, 10000)}
+MEMORY_TOOL = "remember_information"
 ROBOT_TOOLS = {
     "set_led": ("Imposta il colore di tutti i LED", RGB, ["r", "g", "b"]),
     "set_single_led": ("Imposta un singolo LED quando l'utente indica il suo indice", {**RGB, "led": integer("Indice del singolo LED richiesto", 0, 19)}, ["led", "r", "g", "b"]),
@@ -60,7 +61,15 @@ def tool_schema(name, description, properties, required):
 
 
 def build_tools(skills):
-    tools = []
+    tools = [tool_schema(
+        MEMORY_TOOL,
+        "Salva nella memoria di lungo periodo un fatto personale stabile o una "
+        "informazione durevole che Andrea chiede di ricordare. Include compleanni, "
+        "nomi e preferenze. Copia una frase completa dalla richiesta dell'utente "
+        "o dal contesto degli eventi. Non salvare domande, segnaposto o dati mancanti.",
+        {"information": field("string", "Ricordo completo e autonomo", maxLength=320)},
+        ["information"],
+    )]
     for skill in skills:
         hints = get_type_hints(skill.execute)
         properties, required = {}, []
@@ -76,6 +85,26 @@ def build_tools(skills):
     for name, (description, properties, required) in ROBOT_TOOLS.items():
         tools.append(tool_schema(name, description, properties, required))
     return tools
+
+
+def extract_memory_calls(calls):
+    """Separate validated memory proposals from robot and skill calls."""
+    memories, remaining = [], []
+    for call in calls:
+        function = call["function"]
+        if function["name"] != MEMORY_TOOL:
+            remaining.append(call)
+            continue
+        arguments = function.get("arguments", {})
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if not isinstance(arguments, dict) or set(arguments) != {"information"}:
+            raise ValueError("Argomenti non validi per remember_information")
+        information = arguments["information"]
+        if not isinstance(information, str) or not information.strip() or len(information.strip()) > 320:
+            raise ValueError("Ricordo non valido")
+        memories.append(information.strip())
+    return memories, remaining
 
 
 def validate_value(value, schema):
