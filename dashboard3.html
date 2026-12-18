@@ -696,7 +696,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
         <div class="card">
           <div class="card-title">Modello LLM</div>
           <label for="llm-model" class="sub">Modello Ollama</label>
-          <input class="input" id="llm-model" type="text" maxlength="200" placeholder="es. gemma4:e4b">
+          <select class="input" id="llm-model" onchange="document.getElementById('llm-save').disabled = !this.value" disabled><option value="">Caricamento modelli…</option></select>
           <div class="btn-row">
             <button class="btn btn-primary" id="llm-save" onclick="saveLlmSettings()">Salva modello</button>
             <button class="btn" onclick="loadLlmSettings()">Ricarica</button>
@@ -713,8 +713,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
           <select class="input" id="stt-language"></select>
           <div class="btn-row">
             <button class="btn btn-primary" id="audio-save" onclick="saveAudioSettings()">Salva audio</button>
+            <button class="btn" id="audio-preview" onclick="previewAudioVoice()">Ascolta voce</button>
             <button class="btn" onclick="loadAudioSettings()">Ricarica</button>
           </div>
+          <audio id="audio-player" controls hidden></audio>
           <span class="sub" id="audio-feedback" role="status" aria-live="polite">In attesa</span>
         </div>
         </div>
@@ -751,6 +753,43 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
 </div>
 
 <script>
+let audioSettingsBusy = false;
+let audioLoadVersion = 0;
+let previewUrl = null;
+
+async function settingsResponseError(response) {
+  try {
+    const body = await response.json();
+    return typeof body.detail === 'string' ? body.detail : `Errore HTTP ${response.status}`;
+  } catch (error) { return `Errore HTTP ${response.status}`; }
+}
+
+async function previewAudioVoice() {
+  const voice = document.getElementById('tts-voice').value;
+  const feedback = document.getElementById('audio-feedback');
+  const button = document.getElementById('audio-preview');
+  if (!voice) { feedback.textContent = 'Seleziona una voce.'; return; }
+  button.disabled = true;
+  feedback.textContent = 'Generazione anteprima…';
+  try {
+    const url = new URL(audioSettingsUrl());
+    url.pathname = '/audio/preview';
+    const response = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice })
+    });
+    if (!response.ok) throw new Error(await settingsResponseError(response));
+    const blob = await response.blob();
+    const player = document.getElementById('audio-player');
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = URL.createObjectURL(blob);
+    player.src = previewUrl;
+    player.hidden = false;
+    feedback.textContent = 'Anteprima pronta';
+    player.play().catch(() => {});
+  } catch (error) { feedback.textContent = error.message || 'Anteprima non riuscita.'; }
+  finally { button.disabled = false; }
+}
+
 function audioSettingsUrl() {
   const url = new URL(llmSettingsUrl());
   url.pathname = '/audio/settings';
@@ -770,17 +809,22 @@ function displayAudioSettings(settings) {
 }
 
 async function loadAudioSettings() {
+  if (audioSettingsBusy) return;
+  const version = ++audioLoadVersion;
   const feedback = document.getElementById('audio-feedback');
   feedback.textContent = 'Caricamento…';
   try {
     const response = await fetch(audioSettingsUrl());
     if (!response.ok) throw new Error();
-    displayAudioSettings(await response.json());
+    const settings = await response.json();
+    if (version !== audioLoadVersion) return;
+    displayAudioSettings(settings);
     feedback.textContent = 'Configurazione attiva';
-  } catch (error) { feedback.textContent = 'Impossibile leggere la configurazione audio.'; }
+  } catch (error) { if (version === audioLoadVersion) feedback.textContent = 'Impossibile leggere la configurazione audio.'; }
 }
 
 async function saveAudioSettings() {
+  if (audioSettingsBusy) return;
   const feedback = document.getElementById('audio-feedback');
   const button = document.getElementById('audio-save');
   const settings = {
@@ -793,17 +837,29 @@ async function saveAudioSettings() {
     return;
   }
   button.disabled = true;
+  audioSettingsBusy = true;
+  ++audioLoadVersion;
+  const fields = ['tts-voice', 'stt-model', 'stt-language'].map(id => document.getElementById(id));
+  fields.forEach(field => { field.disabled = true; });
   feedback.textContent = 'Salvataggio e caricamento STT in corso…';
   try {
     const response = await fetch(audioSettingsUrl(), {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings)
     });
-    if (!response.ok) throw new Error();
-    displayAudioSettings(await response.json());
-    feedback.textContent = 'Configurazione audio salvata';
-  } catch (error) { feedback.textContent = 'Salvataggio fallito. Verifica i log del server.'; }
-  finally { button.disabled = false; }
+    if (!response.ok) throw new Error(await settingsResponseError(response));
+    const active = await response.json();
+    displayAudioSettings(active);
+    if (active.tts_voice !== settings.tts_voice || active.stt_model !== settings.stt_model ||
+        active.stt_language !== settings.stt_language) {
+      throw new Error('Il server ha restituito una configurazione diversa da quella richiesta.');
+    }
+    feedback.textContent = 'Configurazione audio salvata e attiva';
+  } catch (error) { feedback.textContent = error.message || 'Salvataggio fallito.'; }
+  finally { button.disabled = false; audioSettingsBusy = false; fields.forEach(field => { field.disabled = false; }); }
 }
+
+let llmLoadVersion = 0;
+let llmSaving = false;
 
 function llmSettingsUrl() {
   const url = new URL(document.getElementById('ws-host').value);
@@ -815,37 +871,62 @@ function llmSettingsUrl() {
 }
 
 async function loadLlmSettings() {
+  if (llmSaving) return;
+  const version = ++llmLoadVersion;
   const feedback = document.getElementById('llm-feedback');
+  const select = document.getElementById('llm-model');
+  const button = document.getElementById('llm-save');
+  select.disabled = true;
+  button.disabled = true;
   feedback.textContent = 'Caricamento…';
   try {
     const response = await fetch(llmSettingsUrl());
-    if (!response.ok) throw new Error();
+    if (!response.ok) throw new Error(await settingsResponseError(response));
     const settings = await response.json();
-    document.getElementById('llm-model').value = settings.model;
-    feedback.textContent = 'Modello attivo';
+    if (version !== llmLoadVersion) return;
+    select.replaceChildren(...settings.models.map(model => new Option(model, model)));
+    if (settings.models.includes(settings.model)) {
+      select.value = settings.model;
+      feedback.textContent = 'Modello attivo';
+    } else {
+      select.prepend(new Option('Seleziona un modello', ''));
+      select.value = '';
+      feedback.textContent = settings.models.length ? `Modello attivo assente: ${settings.model}` : 'Nessun modello presente su Ollama';
+    }
+    select.disabled = !settings.models.length;
+    button.disabled = !select.value;
   } catch (error) {
-    feedback.textContent = 'Impossibile leggere la configurazione dal server.';
+    if (version !== llmLoadVersion) return;
+    select.replaceChildren(new Option('Modelli non disponibili', ''));
+    feedback.textContent = error.message || 'Impossibile leggere i modelli Ollama.';
   }
 }
 
 async function saveLlmSettings() {
-  const model = document.getElementById('llm-model').value.trim();
+  if (llmSaving) return;
+  const select = document.getElementById('llm-model');
+  const model = select.value;
   const feedback = document.getElementById('llm-feedback');
   if (!model) { feedback.textContent = 'Inserisci un nome modello.'; return; }
   const button = document.getElementById('llm-save');
+  llmSaving = true;
+  ++llmLoadVersion;
+  select.disabled = true;
   button.disabled = true;
   feedback.textContent = 'Salvataggio…';
   try {
     const response = await fetch(llmSettingsUrl(), {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model })
     });
-    if (!response.ok) throw new Error();
+    if (!response.ok) throw new Error(await settingsResponseError(response));
     const settings = await response.json();
-    document.getElementById('llm-model').value = settings.model;
+    select.replaceChildren(...settings.models.map(name => new Option(name, name)));
+    select.value = settings.model;
+    if (settings.model !== model) throw new Error('Il modello attivo è diverso da quello richiesto.');
     feedback.textContent = 'Modello salvato e attivo';
   } catch (error) {
-    feedback.textContent = 'Salvataggio non riuscito. Verifica la connessione al server.';
-  } finally { button.disabled = false; }
+    feedback.textContent = error.message || 'Salvataggio non riuscito.';
+  } finally { button.disabled = false; select.disabled = false; llmSaving = false; }
 }
 
 // ─── STATO ───────────────────────────────────────────
@@ -2283,10 +2364,10 @@ function setChatTyping(visible) {
   const message = document.createElement('div');
   message.id = 'chat-typing';
   message.className = 'chat-message bot chat-typing';
-  message.setAttribute('aria-label', 'Monty sta scrivendo');
+  message.setAttribute('aria-label', 'Monty sta pensando');
   const meta = document.createElement('div');
   meta.className = 'chat-meta';
-  meta.textContent = 'Monty · sta scrivendo';
+  meta.textContent = 'Monty · sta pensando';
   const bubble = document.createElement('div');
   bubble.className = 'bubble bot';
   bubble.setAttribute('aria-hidden', 'true');

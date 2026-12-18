@@ -12,6 +12,10 @@ import asyncio
 import json
 import logging
 import subprocess
+import io
+import wave
+from urllib.request import urlopen
+from urllib.error import URLError
 import unicodedata
 import numpy as np
 import time
@@ -19,9 +23,10 @@ from datetime import datetime
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from pathlib import Path
+from dataclasses import dataclass
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
 import ollama
@@ -45,6 +50,7 @@ CHANNELS         = 1
 WHISPER_MODEL    = "base"
 OLLAMA_MODEL     = "gemma4:e4b"
 OLLAMA_HOST      = "http://127.0.0.1:11434"
+ollama_client = ollama.Client(host=OLLAMA_HOST)
 PROJECT_DIR = Path(__file__).resolve().parent
 AUDIO_SETTINGS_PATH = PROJECT_DIR / "audio_settings.json"
 TTS_VOICE = "it_IT-riccardo-x_low.onnx"
@@ -290,6 +296,51 @@ log.info("Caricamento Whisper '%s'...", WHISPER_MODEL)
 whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 log.info("Whisper pronto.")
 
+
+@dataclass(frozen=True)
+class AudioRuntime:
+    tts_voice: str
+    stt_model: str
+    stt_language: str
+    whisper: object
+
+
+audio_runtime = AudioRuntime(TTS_VOICE, WHISPER_MODEL, STT_LANGUAGE, whisper)
+
+
+def piper_voice_config(voice: str):
+    path = available_tts_voices().get(voice)
+    if path is None:
+        raise ValueError("Voce Piper non disponibile.")
+    try:
+        config = json.loads(Path(str(path) + ".json").read_text(encoding="utf-8"))
+        rate = int(config["audio"]["sample_rate"])
+        if rate <= 0:
+            raise ValueError("Frequenza audio non valida.")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Configurazione della voce Piper non valida.") from exc
+    return path, rate
+
+
+def render_piper_voice(text: str, voice: str):
+    path, rate = piper_voice_config(voice)
+    env = os.environ.copy()
+    env["LANG"] = "it_IT.UTF-8"
+    env["LC_ALL"] = "it_IT.UTF-8"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        result = subprocess.run(
+            ["piper", "--model", str(path), "--output_raw"],
+            input=unicodedata.normalize("NFC", text).encode("utf-8"),
+            capture_output=True, timeout=120, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Piper non disponibile o caricamento della voce scaduto.") from exc
+    if result.returncode != 0 or not result.stdout or len(result.stdout) % 2:
+        log.error("[TTS] Verifica voce fallita: %s", result.stderr.decode(errors="replace"))
+        raise ValueError("Piper non riesce a caricare la voce selezionata.")
+    return result.stdout, rate
+
 # ─── UTILITÀ AUDIO ───────────────────────────────────────────────────────────
 def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     """Converte buffer PCM16 little-endian in float32 normalizzato [-1, 1]."""
@@ -308,10 +359,11 @@ def pcm16_rms(raw: bytes) -> int:
 
 def transcribe_audio(raw_bytes: bytes) -> str:
     """STT con FasterWhisper."""
+    runtime = audio_runtime
     audio_f32 = pcm16_bytes_to_float32(raw_bytes)
-    segments, info = whisper.transcribe(
+    segments, info = runtime.whisper.transcribe(
         audio_f32,
-        language=None if STT_LANGUAGE == "auto" else STT_LANGUAGE,
+        language=None if runtime.stt_language == "auto" else runtime.stt_language,
         beam_size=5,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500}
@@ -411,7 +463,7 @@ async def process_with_llm(
                 f"{event_lines}"
             )
         response = await asyncio.to_thread(
-            ollama.chat,
+            ollama_client.chat,
             model=OLLAMA_MODEL,
             messages=[
                 {"role": "system",  "content": build_system_prompt()},
@@ -456,40 +508,11 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
         return
 
     log.info("[TTS] Sintesi: '%s'", text)
+    voice = audio_runtime.tts_voice
+    log.info("[TTS] Voce attiva per questa sintesi: %s", voice)
 
     def run_piper(t: str) -> bytes:
-               
-        t = unicodedata.normalize("NFC", t)
-        voice_path = available_tts_voices().get(TTS_VOICE)
-        if voice_path is None:
-            raise FileNotFoundError("Voce Piper non disponibile")
-        model_path = str(voice_path)
-        voice_config = json.loads(Path(model_path + ".json").read_text(encoding="utf-8"))
-        piper_rate = int(voice_config["audio"]["sample_rate"])
-        
-        # Forza l'ambiente UTF-8 per il subprocess
-        env = os.environ.copy()
-        env["LANG"] = "it_IT.UTF-8"
-        env["LC_ALL"] = "it_IT.UTF-8"
-        env["PYTHONIOENCODING"] = "utf-8"
-        
-        
-
-
-        result = subprocess.run(
-            ["piper", "--model", model_path, "--output_raw"],
-            input=t.encode("utf-8"),
-            capture_output=True,
-            env=env
-        )
-        if result.returncode != 0:
-            log.error("[TTS] Piper stderr: %s", result.stderr.decode(errors='replace'))
-            return b""
-        # return result.stdout
-        
-        
-        
-        raw_pcm = result.stdout
+        raw_pcm, piper_rate = render_piper_voice(t, voice)
         if not raw_pcm:
             return b""
         
@@ -1885,23 +1908,52 @@ audio_settings_lock = asyncio.Lock()
 
 @app.get("/audio/settings")
 async def get_audio_settings():
+    runtime = audio_runtime
     return {
-        "tts_voice": TTS_VOICE, "stt_model": WHISPER_MODEL, "stt_language": STT_LANGUAGE,
+        "tts_voice": runtime.tts_voice, "stt_model": runtime.stt_model,
+        "stt_language": runtime.stt_language,
         "tts_voices": sorted(available_tts_voices()),
         "stt_models": STT_MODELS, "stt_languages": STT_LANGUAGES,
     }
 
 
+class VoicePreview(BaseModel):
+    voice: str
+
+
+@app.post("/audio/preview")
+async def preview_audio_voice(settings: VoicePreview):
+    try:
+        pcm, rate = await asyncio.to_thread(
+            render_piper_voice, "Ciao Andrea, questa è una prova della voce di Monty.", settings.voice
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(rate)
+        audio.writeframes(pcm)
+    return Response(content=output.getvalue(), media_type="audio/wav")
+
+
 @app.put("/audio/settings")
 async def update_audio_settings(settings: AudioSettings):
-    global TTS_VOICE, WHISPER_MODEL, STT_LANGUAGE, whisper
+    global audio_runtime
     async with audio_settings_lock:
         if (settings.tts_voice not in available_tts_voices()
                 or settings.stt_model not in STT_MODELS
                 or settings.stt_language not in STT_LANGUAGES):
             raise HTTPException(status_code=422, detail="Configurazione audio non valida.")
-        next_whisper = whisper
-        if settings.stt_model != WHISPER_MODEL:
+        current = audio_runtime
+        if settings.tts_voice != current.tts_voice:
+            try:
+                await asyncio.to_thread(render_piper_voice, "Prova.", settings.tts_voice)
+            except ValueError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        next_whisper = current.whisper
+        if settings.stt_model != current.stt_model:
             try:
                 next_whisper = await asyncio.to_thread(
                     WhisperModel, settings.stt_model, device="cpu", compute_type="int8"
@@ -1918,16 +1970,32 @@ async def update_audio_settings(settings: AudioSettings):
             temporary_path.replace(AUDIO_SETTINGS_PATH)
         except OSError as exc:
             raise HTTPException(status_code=500, detail="Impossibile salvare la configurazione audio.") from exc
-        whisper = next_whisper
-        TTS_VOICE = settings.tts_voice
-        WHISPER_MODEL = settings.stt_model
-        STT_LANGUAGE = settings.stt_language
+        audio_runtime = AudioRuntime(
+            settings.tts_voice, settings.stt_model, settings.stt_language, next_whisper
+        )
+        log.info("[Audio] Attivi: Piper=%s Whisper=%s lingua=%s",
+                 audio_runtime.tts_voice, audio_runtime.stt_model, audio_runtime.stt_language)
     return await get_audio_settings()
+
+
+def list_ollama_models():
+    try:
+        with urlopen(OLLAMA_HOST.rstrip("/") + "/api/tags", timeout=5) as response:
+            data = json.load(response)
+        if not isinstance(data["models"], list):
+            raise ValueError("Elenco modelli non valido")
+        return sorted({item["name"] for item in data["models"]
+                       if isinstance(item, dict) and isinstance(item.get("name"), str)
+                       and item["name"]})
+    except (OSError, URLError, ValueError, KeyError, TypeError) as exc:
+        log.warning("Impossibile leggere i modelli Ollama: %s", exc)
+        raise HTTPException(status_code=503, detail="Ollama non è raggiungibile o ha restituito dati non validi.") from exc
 
 
 @app.get("/llm/settings")
 async def get_llm_settings():
-    return {"model": OLLAMA_MODEL}
+    models = await asyncio.to_thread(list_ollama_models)
+    return {"model": OLLAMA_MODEL, "models": models}
 
 
 @app.put("/llm/settings")
@@ -1936,6 +2004,9 @@ async def update_llm_settings(settings: LLMSettings):
     model = settings.model.strip()
     if not model:
         raise HTTPException(status_code=422, detail="Inserisci un nome modello.")
+    models = await asyncio.to_thread(list_ollama_models)
+    if model not in models:
+        raise HTTPException(status_code=422, detail="Il modello selezionato non è presente su Ollama.")
     try:
         temporary_path = LLM_SETTINGS_PATH.with_suffix(".json.tmp")
         temporary_path.write_text(json.dumps({"model": model}, ensure_ascii=False), encoding="utf-8")
@@ -1944,7 +2015,7 @@ async def update_llm_settings(settings: LLMSettings):
         log.error("Salvataggio configurazione LLM fallito: %s", exc)
         raise HTTPException(status_code=500, detail="Impossibile salvare la configurazione.") from exc
     OLLAMA_MODEL = model
-    return {"model": OLLAMA_MODEL}
+    return {"model": OLLAMA_MODEL, "models": models}
 
 
 # ─── HTTP: STATUS ─────────────────────────────────────────────────────────────
