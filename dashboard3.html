@@ -692,6 +692,33 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
     <section class="view" id="view-sistema">
       <div class="view-head"><h2>Sistema</h2><p>Connessioni, telemetria, diagnostica e log eventi.</p></div>
       <div class="cols">
+        <div style="display:flex;flex-direction:column;gap:16px;min-width:0">
+        <div class="card">
+          <div class="card-title">Modello LLM</div>
+          <label for="llm-model" class="sub">Modello Ollama</label>
+          <input class="input" id="llm-model" type="text" maxlength="200" placeholder="es. gemma4:e4b">
+          <div class="btn-row">
+            <button class="btn btn-primary" id="llm-save" onclick="saveLlmSettings()">Salva modello</button>
+            <button class="btn" onclick="loadLlmSettings()">Ricarica</button>
+          </div>
+          <span class="sub" id="llm-feedback" role="status" aria-live="polite">In attesa</span>
+        </div>
+        <div class="card">
+          <div class="card-title">Voce TTS / STT</div>
+          <label for="tts-voice" class="sub">Voce TTS · Piper</label>
+          <select class="input" id="tts-voice"></select>
+          <label for="stt-model" class="sub">Modello STT · Whisper</label>
+          <select class="input" id="stt-model"></select>
+          <label for="stt-language" class="sub">Lingua STT</label>
+          <select class="input" id="stt-language"></select>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="audio-save" onclick="saveAudioSettings()">Salva audio</button>
+            <button class="btn" onclick="loadAudioSettings()">Ricarica</button>
+          </div>
+          <span class="sub" id="audio-feedback" role="status" aria-live="polite">In attesa</span>
+        </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:16px;min-width:0">
         <div class="card">
           <div class="card-title">Stato</div>
           <div>
@@ -717,12 +744,110 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
             <div class="log-entry"><span class="log-ts">--:--:--</span><span class="log-type" style="color:var(--text-dim)">dashboard_ready</span><span class="log-body">Monty Control Center caricato.</span></div>
           </div>
         </div>
+        </div>
       </div>
     </section>
   </main>
 </div>
 
 <script>
+function audioSettingsUrl() {
+  const url = new URL(llmSettingsUrl());
+  url.pathname = '/audio/settings';
+  return url.toString();
+}
+
+function displayAudioSettings(settings) {
+  for (const [id, values, selected] of [
+    ['tts-voice', settings.tts_voices, settings.tts_voice],
+    ['stt-model', settings.stt_models, settings.stt_model],
+    ['stt-language', settings.stt_languages, settings.stt_language]
+  ]) {
+    const select = document.getElementById(id);
+    select.replaceChildren(...values.map(value => new Option(value === 'auto' ? 'Rilevamento automatico' : value, value)));
+    select.value = selected;
+  }
+}
+
+async function loadAudioSettings() {
+  const feedback = document.getElementById('audio-feedback');
+  feedback.textContent = 'Caricamento…';
+  try {
+    const response = await fetch(audioSettingsUrl());
+    if (!response.ok) throw new Error();
+    displayAudioSettings(await response.json());
+    feedback.textContent = 'Configurazione attiva';
+  } catch (error) { feedback.textContent = 'Impossibile leggere la configurazione audio.'; }
+}
+
+async function saveAudioSettings() {
+  const feedback = document.getElementById('audio-feedback');
+  const button = document.getElementById('audio-save');
+  const settings = {
+    tts_voice: document.getElementById('tts-voice').value,
+    stt_model: document.getElementById('stt-model').value,
+    stt_language: document.getElementById('stt-language').value
+  };
+  if (!settings.tts_voice || !settings.stt_model || !settings.stt_language) {
+    feedback.textContent = 'Seleziona una configurazione valida.';
+    return;
+  }
+  button.disabled = true;
+  feedback.textContent = 'Salvataggio e caricamento STT in corso…';
+  try {
+    const response = await fetch(audioSettingsUrl(), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings)
+    });
+    if (!response.ok) throw new Error();
+    displayAudioSettings(await response.json());
+    feedback.textContent = 'Configurazione audio salvata';
+  } catch (error) { feedback.textContent = 'Salvataggio fallito. Verifica i log del server.'; }
+  finally { button.disabled = false; }
+}
+
+function llmSettingsUrl() {
+  const url = new URL(document.getElementById('ws-host').value);
+  url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+  url.pathname = '/llm/settings';
+  url.search = '';
+  url.hash = '';
+  return url.toString();
+}
+
+async function loadLlmSettings() {
+  const feedback = document.getElementById('llm-feedback');
+  feedback.textContent = 'Caricamento…';
+  try {
+    const response = await fetch(llmSettingsUrl());
+    if (!response.ok) throw new Error();
+    const settings = await response.json();
+    document.getElementById('llm-model').value = settings.model;
+    feedback.textContent = 'Modello attivo';
+  } catch (error) {
+    feedback.textContent = 'Impossibile leggere la configurazione dal server.';
+  }
+}
+
+async function saveLlmSettings() {
+  const model = document.getElementById('llm-model').value.trim();
+  const feedback = document.getElementById('llm-feedback');
+  if (!model) { feedback.textContent = 'Inserisci un nome modello.'; return; }
+  const button = document.getElementById('llm-save');
+  button.disabled = true;
+  feedback.textContent = 'Salvataggio…';
+  try {
+    const response = await fetch(llmSettingsUrl(), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model })
+    });
+    if (!response.ok) throw new Error();
+    const settings = await response.json();
+    document.getElementById('llm-model').value = settings.model;
+    feedback.textContent = 'Modello salvato e attivo';
+  } catch (error) {
+    feedback.textContent = 'Salvataggio non riuscito. Verifica la connessione al server.';
+  } finally { button.disabled = false; }
+}
+
 // ─── STATO ───────────────────────────────────────────
 let ws = null;
 let diagnosticTimeout = null;
@@ -2469,7 +2594,7 @@ function showTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
   try { localStorage.setItem('monty_tab', name); } catch (e) {}
-  if (name === 'sistema') { const p = document.getElementById('log-panel'); p.scrollTop = p.scrollHeight; }
+  if (name === 'sistema') { const p = document.getElementById('log-panel'); p.scrollTop = p.scrollHeight; loadLlmSettings(); loadAudioSettings(); }
   if (name === 'esplora' && typeof drawRadarMap === 'function') drawRadarMap();
 }
 

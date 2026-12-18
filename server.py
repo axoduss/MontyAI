@@ -19,7 +19,9 @@ from datetime import datetime
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+from pathlib import Path
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
 import ollama
@@ -43,6 +45,58 @@ CHANNELS         = 1
 WHISPER_MODEL    = "base"
 OLLAMA_MODEL     = "gemma4:e4b"
 OLLAMA_HOST      = "http://127.0.0.1:11434"
+PROJECT_DIR = Path(__file__).resolve().parent
+AUDIO_SETTINGS_PATH = PROJECT_DIR / "audio_settings.json"
+TTS_VOICE = "it_IT-riccardo-x_low.onnx"
+STT_LANGUAGE = "it"
+STT_MODELS = ("tiny", "base", "small", "medium", "large-v3", "turbo")
+STT_LANGUAGES = ("it", "en", "auto")
+
+
+def available_tts_voices():
+    voices = {}
+    for folder in (PROJECT_DIR, PROJECT_DIR / "voices"):
+        for path in folder.glob("*.onnx"):
+            if Path(str(path) + ".json").is_file():
+                voices[path.relative_to(PROJECT_DIR).as_posix()] = path
+    return voices
+
+
+class AudioSettings(BaseModel):
+    tts_voice: str
+    stt_model: str
+    stt_language: str
+
+
+try:
+    _audio_settings = AudioSettings(**json.loads(AUDIO_SETTINGS_PATH.read_text(encoding="utf-8")))
+    if (_audio_settings.tts_voice in available_tts_voices()
+            and _audio_settings.stt_model in STT_MODELS
+            and _audio_settings.stt_language in STT_LANGUAGES):
+        TTS_VOICE = _audio_settings.tts_voice
+        WHISPER_MODEL = _audio_settings.stt_model
+        STT_LANGUAGE = _audio_settings.stt_language
+except FileNotFoundError:
+    pass
+except (ValueError, TypeError, OSError) as exc:
+    log.warning("Configurazione audio non caricata: %s", exc)
+
+LLM_SETTINGS_PATH = Path(__file__).with_name("llm_settings.json")
+
+
+class LLMSettings(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+
+
+try:
+    _saved_llm_settings = LLMSettings(**json.loads(LLM_SETTINGS_PATH.read_text(encoding="utf-8")))
+    if _saved_llm_settings.model.strip():
+        OLLAMA_MODEL = _saved_llm_settings.model.strip()
+except FileNotFoundError:
+    pass
+except (ValueError, TypeError, OSError) as exc:
+    log.warning("Configurazione LLM non caricata: %s", exc)
+
 MAX_AUDIO_SEC    = 30
 
 
@@ -257,7 +311,7 @@ def transcribe_audio(raw_bytes: bytes) -> str:
     audio_f32 = pcm16_bytes_to_float32(raw_bytes)
     segments, info = whisper.transcribe(
         audio_f32,
-        language="it",
+        language=None if STT_LANGUAGE == "auto" else STT_LANGUAGE,
         beam_size=5,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500}
@@ -406,7 +460,12 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
     def run_piper(t: str) -> bytes:
                
         t = unicodedata.normalize("NFC", t)
-        model_path = os.path.join(os.path.dirname(__file__), "it_IT-riccardo-x_low.onnx")
+        voice_path = available_tts_voices().get(TTS_VOICE)
+        if voice_path is None:
+            raise FileNotFoundError("Voce Piper non disponibile")
+        model_path = str(voice_path)
+        voice_config = json.loads(Path(model_path + ".json").read_text(encoding="utf-8"))
+        piper_rate = int(voice_config["audio"]["sample_rate"])
         
         # Forza l'ambiente UTF-8 per il subprocess
         env = os.environ.copy()
@@ -434,8 +493,8 @@ async def synthesize_and_send(text: str, emotion: str = "happy"):
         if not raw_pcm:
             return b""
         
-        # ── Resample da 16000 Hz (Piper x_low) a 22050 Hz (ESP32 I2S) ──
-        PIPER_RATE = 16000
+        # Ricampiona dalla frequenza della voce Piper a quella dell'ESP32.
+        PIPER_RATE = piper_rate
         ESP32_RATE = 22050
         
         samples = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32)
@@ -1819,6 +1878,73 @@ async def ws_dashboard(ws: WebSocket):
         if ws in robot.dashboard_ws:
             robot.dashboard_ws.remove(ws)
         log.info("[Dashboard] Disconnessa.")
+
+
+audio_settings_lock = asyncio.Lock()
+
+
+@app.get("/audio/settings")
+async def get_audio_settings():
+    return {
+        "tts_voice": TTS_VOICE, "stt_model": WHISPER_MODEL, "stt_language": STT_LANGUAGE,
+        "tts_voices": sorted(available_tts_voices()),
+        "stt_models": STT_MODELS, "stt_languages": STT_LANGUAGES,
+    }
+
+
+@app.put("/audio/settings")
+async def update_audio_settings(settings: AudioSettings):
+    global TTS_VOICE, WHISPER_MODEL, STT_LANGUAGE, whisper
+    async with audio_settings_lock:
+        if (settings.tts_voice not in available_tts_voices()
+                or settings.stt_model not in STT_MODELS
+                or settings.stt_language not in STT_LANGUAGES):
+            raise HTTPException(status_code=422, detail="Configurazione audio non valida.")
+        next_whisper = whisper
+        if settings.stt_model != WHISPER_MODEL:
+            try:
+                next_whisper = await asyncio.to_thread(
+                    WhisperModel, settings.stt_model, device="cpu", compute_type="int8"
+                )
+            except Exception as exc:
+                log.error("Caricamento Whisper fallito: %s", exc)
+                raise HTTPException(status_code=503, detail="Impossibile caricare il modello STT.") from exc
+        try:
+            temporary_path = AUDIO_SETTINGS_PATH.with_suffix(".json.tmp")
+            temporary_path.write_text(json.dumps({
+                "tts_voice": settings.tts_voice, "stt_model": settings.stt_model,
+                "stt_language": settings.stt_language,
+            }), encoding="utf-8")
+            temporary_path.replace(AUDIO_SETTINGS_PATH)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Impossibile salvare la configurazione audio.") from exc
+        whisper = next_whisper
+        TTS_VOICE = settings.tts_voice
+        WHISPER_MODEL = settings.stt_model
+        STT_LANGUAGE = settings.stt_language
+    return await get_audio_settings()
+
+
+@app.get("/llm/settings")
+async def get_llm_settings():
+    return {"model": OLLAMA_MODEL}
+
+
+@app.put("/llm/settings")
+async def update_llm_settings(settings: LLMSettings):
+    global OLLAMA_MODEL
+    model = settings.model.strip()
+    if not model:
+        raise HTTPException(status_code=422, detail="Inserisci un nome modello.")
+    try:
+        temporary_path = LLM_SETTINGS_PATH.with_suffix(".json.tmp")
+        temporary_path.write_text(json.dumps({"model": model}, ensure_ascii=False), encoding="utf-8")
+        temporary_path.replace(LLM_SETTINGS_PATH)
+    except OSError as exc:
+        log.error("Salvataggio configurazione LLM fallito: %s", exc)
+        raise HTTPException(status_code=500, detail="Impossibile salvare la configurazione.") from exc
+    OLLAMA_MODEL = model
+    return {"model": OLLAMA_MODEL}
 
 
 # ─── HTTP: STATUS ─────────────────────────────────────────────────────────────
