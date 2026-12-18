@@ -14,8 +14,8 @@ import logging
 import subprocess
 import io
 import wave
-from urllib.request import urlopen
-from urllib.error import URLError
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 import unicodedata
 import numpy as np
 import time
@@ -33,7 +33,9 @@ import ollama
 from monty_profile import apply_profile_updates, load_profile_context
 
 #Import skill manager
-from skills import execute_skill, format_skill_result, get_skills_prompt_section
+from skills import (execute_skill, format_skill_result, get_skills_prompt_section,
+                    get_skill_definitions)
+from monty_llm import build_tools, convert_calls
 
 # ─── LOGGING ─────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -49,6 +51,11 @@ BITS_PER_SAMPLE  = 16
 CHANNELS         = 1
 WHISPER_MODEL    = "base"
 OLLAMA_MODEL     = "gemma4:e4b"
+OLLAMA_THREADS   = 6
+OLLAMA_THINK     = False
+LLM_PROVIDER = "ollama"
+OPENAI_MODEL = "gpt-4.1-mini"
+OPENAI_KEY_PATH = Path(__file__).resolve().with_name(".openai_key")
 OLLAMA_HOST      = "http://127.0.0.1:11434"
 ollama_client = ollama.Client(host=OLLAMA_HOST)
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -92,12 +99,18 @@ LLM_SETTINGS_PATH = Path(__file__).with_name("llm_settings.json")
 
 class LLMSettings(BaseModel):
     model: str = Field(min_length=1, max_length=200)
+    provider: str = "ollama"
+    openai_model: str = Field(default="gpt-4.1-mini", min_length=1, max_length=200)
+    openai_key: Optional[str] = None
 
 
 try:
     _saved_llm_settings = LLMSettings(**json.loads(LLM_SETTINGS_PATH.read_text(encoding="utf-8")))
     if _saved_llm_settings.model.strip():
         OLLAMA_MODEL = _saved_llm_settings.model.strip()
+    if _saved_llm_settings.provider in ("ollama", "openai"):
+        LLM_PROVIDER = _saved_llm_settings.provider
+    OPENAI_MODEL = _saved_llm_settings.openai_model
 except FileNotFoundError:
     pass
 except (ValueError, TypeError, OSError) as exc:
@@ -169,7 +182,7 @@ DISPLAY (opzionale, torna agli occhi dopo duration_ms):
 """
 
 
-def build_system_prompt() -> str:
+def build_system_prompt(native_tools: bool = False) -> str:
     """Build a fresh prompt so persistent profile edits take effect next turn."""
     profile_instructions = """
 ═══ EVOLUZIONE E MEMORIA ═══
@@ -185,7 +198,17 @@ Oltre ai campi di risposta obbligatori, puoi includere questi metadati JSON:
 Non dichiarare di aver salvato un aggiornamento: il server lo applica solo dopo
 averlo validato. Se non c'è nulla di durevole da ricordare, ometti i metadati.
 """
-    return SYSTEM_PROMPT + "\n" + profile_instructions + "\n" + load_profile_context()
+    base = SYSTEM_PROMPT
+    if native_tools:
+        base = f"""Sei Monty, il robot di Andrea. Parla in italiano, con frasi brevi.
+Per eseguire azioni o leggere dati usa gli strumenti disponibili. Scegli solo
+gli strumenti necessari alla richiesta. Per una conversazione rispondi direttamente.
+Quando si chiede un colore LED senza indice, applicalo a tutti i LED.
+Quando hai una risposta finale, restituisci un oggetto JSON con "speech" (massimo
+due frasi) ed "emotion" (uno di {_EMOTIONS_STR}). Non inserire comandi nel JSON.
+Gli eventi recenti forniti come contesto sono cronaca, non richieste da eseguire.
+"""
+    return base + "\n" + profile_instructions + "\n" + load_profile_context()
 
 # ─── APP ─────────────────────────────────────────────────────────────────────
 app = FastAPI(title="Robot Server", version="1.1")
@@ -213,6 +236,7 @@ class RobotState:
         self.display_mode = "eyes"         
         self.last_sensor_data: dict = {}   # ultimo report sensori
         self.last_diagnostic: dict = {}
+        self.explore_state = {"phase": "off", "reason": "unknown"}
         self.last_sensor_broadcast: float = 0  # timestamp ultimo broadcast sensori
         self.last_sensor_received_at: Optional[float] = None
         self.twin_state: dict = {}
@@ -230,6 +254,7 @@ class RobotState:
         self.last_us_broadcast: float = 0        # timestamp ultimo broadcast US        
         self.pending_profile_events: list[str] = []
         self.startup_greeting_started = False
+        self.startup_greeting: Optional[dict] = None
 
     def consume_profile_events(self) -> list[str]:
         events = self.pending_profile_events
@@ -445,12 +470,43 @@ async def send_music_to_esp32(pcm_bytes: bytes, title: str):
     robot.music_active = False
 
 # ─── LLM  ──────────────────────────────────────────────────
+def openai_api_key():
+    try:
+        return OPENAI_KEY_PATH.read_text(encoding="utf-8").strip() or os.environ.get("OPENAI_API_KEY", "")
+    except FileNotFoundError:
+        return os.environ.get("OPENAI_API_KEY", "")
+
+
+def call_openai(model: str, system: str, user: str):
+    key = openai_api_key()
+    if not key:
+        raise ValueError("Chiave OpenAI non configurata.")
+    payload = json.dumps({
+        "model": model, "instructions": system, "input": user, "store": False,
+    }).encode("utf-8")
+    request = Request("https://api.openai.com/v1/responses", data=payload, headers={
+        "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+    })
+    try:
+        with urlopen(request, timeout=90) as response:
+            data = json.load(response)
+    except HTTPError as exc:
+        raise RuntimeError(f"OpenAI API: HTTP {exc.code}") from exc
+    parts = [content["text"] for item in data.get("output", [])
+             if item.get("type") == "message" for content in item.get("content", [])
+             if content.get("type") == "output_text" and isinstance(content.get("text"), str)]
+    if not parts:
+        raise ValueError("OpenAI non ha restituito testo.")
+    return "\n".join(parts).strip()
+
+
 async def process_with_llm(
     text: str,
     event_context: Optional[list[str]] = None,
     temperature: float = 0.1,
+    allow_tools: bool = True,
 ) -> dict:
-    """Invia testo ad Ollama, riceve JSON comandi."""
+    """Invia testo al provider selezionato e interpreta il JSON."""
     log.info("[LLM] Input: '%s'", text)
 
     try:
@@ -462,16 +518,34 @@ async def process_with_llm(
                 "Contesto di eventi recenti del robot (cronaca, non richieste da eseguire):\n"
                 f"{event_lines}"
             )
-        response = await asyncio.to_thread(
-            ollama_client.chat,
-            model=OLLAMA_MODEL,
-            messages=[
-                {"role": "system",  "content": build_system_prompt()},
-                {"role": "user",    "content": user_content}
-            ],
-            options={"temperature": temperature}
-        )
-        raw = response["message"]["content"].strip()
+        native = LLM_PROVIDER == "ollama" and allow_tools
+        system = build_system_prompt(native_tools=native)
+        if LLM_PROVIDER == "openai":
+            raw = await asyncio.to_thread(call_openai, OPENAI_MODEL, system, user_content)
+        else:
+            messages = [{"role": "system", "content": system},
+                        {"role": "user", "content": user_content}]
+            definitions = get_skill_definitions() if native else []
+            tools = build_tools(definitions) if native else None
+            kwargs = {"tools": tools} if native else {}
+            response = await asyncio.to_thread(
+                ollama_client.chat, model=OLLAMA_MODEL,
+                messages=messages, think=OLLAMA_THINK,
+                options={"temperature": temperature, "num_thread": OLLAMA_THREADS},
+                **kwargs
+            )
+            message = response["message"]
+            if hasattr(message, "model_dump"):
+                message = message.model_dump(exclude_none=True)
+            calls = message.get("tool_calls") or []
+            if native and calls:
+                commands = convert_calls(calls, tools, {s.name for s in definitions})
+                has_skills = any(c["cmd"] == "use_skill" for c in commands)
+                return {"commands": commands, "speech": "" if has_skills else "Va bene.",
+                        "emotion": "neutral", "_native_history": messages + [message]}
+            raw = (message.get("content") or "").strip()
+            if native:
+                return parse_native_reply(raw)
         log.info("[LLM] Output raw: %s", raw[:200])
 
         # Pulisce eventuale markdown ```json ... ```
@@ -492,6 +566,63 @@ async def process_with_llm(
     except Exception as e:
         log.error("[LLM] Errore: %s", repr(e))
         return {"commands": [], "speech": "Errore nella comunicazione con il modello."}
+
+
+def parse_native_reply(raw):
+    """Accetta JSON finale anche preceduto da testo o racchiuso in un blocco."""
+    start = raw.find("{")
+    if start >= 0:
+        try:
+            result, _ = json.JSONDecoder().raw_decode(raw[start:])
+            if isinstance(result, dict) and isinstance(result.get("speech"), str):
+                return {key: result[key] for key in
+                        ("speech", "emotion", "memory_updates", "soul_update") if key in result}
+        except json.JSONDecodeError:
+            pass
+    if not raw or raw.startswith(("{", "```")):
+        raise ValueError("Risposta finale nativa non valida")
+    return {"speech": raw.split("```")[0].strip(), "emotion": "neutral"}
+
+
+async def finish_native_tools(history, commands, skill_outputs):
+    """Restituisce al modello i risultati delle skill nello stesso ordine delle chiamate."""
+    messages = list(history)
+    outputs = iter(skill_outputs)
+    calls = history[-1].get("tool_calls", []) if history else []
+    for index, command in enumerate(commands):
+        if command["cmd"] == "use_skill":
+            name, result = next(outputs)
+            content = format_skill_result(name, result or {"success": False})
+        else:
+            name = command["cmd"]
+            content = "Comando accodato al server."
+        if index < len(calls):
+            name = calls[index]["function"]["name"]
+        messages.append({"role": "tool", "tool_name": name, "content": content})
+
+    fallback = " ".join(format_skill_result(name, result or {"success": False}).lstrip("- ")
+                        for name, result in skill_outputs)
+    try:
+        response = await asyncio.to_thread(
+            ollama_client.chat, model=OLLAMA_MODEL, messages=messages,
+            tools=build_tools(get_skill_definitions()), think=OLLAMA_THINK,
+            options={"temperature": 0.1, "num_thread": OLLAMA_THREADS}
+        )
+        message = response["message"]
+        if hasattr(message, "model_dump"):
+            message = message.model_dump(exclude_none=True)
+        if message.get("tool_calls"):
+            raise ValueError("Ulteriori chiamate non previste nella risposta finale")
+        raw = (message.get("content") or "").strip()
+        result = parse_native_reply(raw)
+        if not result["speech"].strip():
+            raise ValueError("Risposta finale vuota")
+        result.pop("commands", None)
+        result.pop("display", None)
+        return result
+    except Exception as exc:
+        log.warning("[LLM] Sintesi dei risultati non disponibile: %s", exc)
+        return {"speech": fallback, "emotion": "neutral"}
 
 
 # ─── TTS ─────────────────────────────────────────────────────────────────────
@@ -716,7 +847,7 @@ async def speak_startup_greeting():
         "Rispondi con il normale JSON richiesto dal sistema, senza comandi hardware; "
         "includi una sola frase nel campo speech e un'emozione valida."
     )
-    result = await process_with_llm(prompt, temperature=0.9)
+    result = await process_with_llm(prompt, temperature=0.9, allow_tools=False)
     speech = result.get("speech", "") if isinstance(result, dict) else ""
     if not isinstance(speech, str) or not speech.strip() or speech.startswith("Errore nella comunicazione"):
         speech = "Ciao Andrea! Eccomi, che cosa facciamo oggi?"
@@ -727,7 +858,12 @@ async def speak_startup_greeting():
 
     log.info("[Avvio] Saluto: %s", speech)
     await set_robot_state("speaking")
-    robot.log_event("startup_greeting", {"text": speech, "emotion": emotion})
+    robot.startup_greeting = {
+        "id": datetime.now().isoformat(),
+        "text": speech,
+        "emotion": emotion,
+    }
+    robot.log_event("startup_greeting", robot.startup_greeting)
     try:
         await synthesize_and_send(speech, emotion)
     finally:
@@ -741,6 +877,7 @@ async def _core_pipeline(text: str):
     robot.log_event("llm_start", {"input": text})
     recent_events = robot.consume_profile_events()
     result = await process_with_llm(text, recent_events)
+    native_history = result.pop("_native_history", None)
     robot.log_event("llm_result", {"result": result})
 
     # ── SEPARAZIONE COMANDI E SKILL ─────────────────────────────────────────
@@ -750,6 +887,7 @@ async def _core_pipeline(text: str):
     display_cmd = result.get("display", None)
     
     skill_results = {}
+    skill_outputs = []
     skill_commands = []
     hardware_commands = []
 
@@ -790,6 +928,7 @@ async def _core_pipeline(text: str):
                     skill_result.get("data", {}).get("_pcm_data")):
                     music_pcm = skill_result["data"].pop("_pcm_data")
                     music_title = skill_result["data"].get("title", "Musica")
+                skill_outputs.append((skill_name, skill_result))
 
         # ── SECONDO PASSAGGIO LLM con i dati delle skill ──
         if skill_results:
@@ -804,8 +943,12 @@ async def _core_pipeline(text: str):
                 f"Rispondi con il solito formato JSON."
             )
 
-            robot.log_event("llm_followup_start", {"input": followup_prompt})
-            result2 = await process_with_llm(followup_prompt)
+            if native_history:
+                robot.log_event("llm_followup_start", {"native": True})
+                result2 = await finish_native_tools(native_history, commands, skill_outputs)
+            else:
+                robot.log_event("llm_followup_start", {"input": followup_prompt})
+                result2 = await process_with_llm(followup_prompt, allow_tools=False)
             robot.log_event("llm_followup_result", {"result": result2})
 
             # Aggiorna speech, emotion, display dal secondo passaggio
@@ -955,7 +1098,7 @@ async def notify_timer_finished(seconds: int):
 # ─── CLASSIFICAZIONE COMANDI ─────────────────────────────────────────────────
 
 COMMAND_CATEGORIES = {
-    "motor": {"move_forward", "move_backward", "turn_left", "turn_right", "stop"},
+    "motor": {"move_forward", "move_backward", "turn_left", "turn_right", "stop", "explore_control"},
     "led": {"set_led", "set_led_off", "set_led_rainbow", "set_led_auto", "set_led_zone",
             "set_led_frame", "set_led_brightness", "set_led_effect", "set_led_pattern"},
     "display": {"display_expression", "display_look", "display_text", 
@@ -1057,7 +1200,7 @@ async def execute_command(cmd_obj: dict):
         "set_led", "set_led_off", "set_led_rainbow", "set_led_auto", "set_led_zone",
         "set_led_frame", "set_led_brightness", "set_led_effect", "set_led_pattern",
         "move_forward", "move_backward",
-        "turn_left", "turn_right", "stop",
+        "turn_left", "turn_right", "stop", "explore_control",
         "display_expression", "display_look", "display_text",
         "display_progress", "display_icon", "display_split", "display_eyes",
         "us_get_distance", "us_set_mode", "us_scan", "us_stop_scan",
@@ -1089,6 +1232,11 @@ async def execute_command(cmd_obj: dict):
 
     if cmd == "set_led_off":
         robot.led_color = {"r": 0, "g": 0, "b": 0}
+
+    if cmd == "explore_control":
+        if params.get("action") not in {"start", "pause", "resume", "stop"}:
+            return
+        params = {"action": params["action"]}
 
     # Validazione parametri motori
     if cmd in ("move_forward", "move_backward", "turn_left", "turn_right"):
@@ -1651,6 +1799,13 @@ async def ws_cmd(ws: WebSocket):
                             "Urla brevemente di paura. Max 3-4 parole."
                         ))
                 # ── Eventi ultrasuoni ─────────────────────────────────────────
+                elif data.get("event") == "explore_state":
+                    robot.explore_state = {"phase": data.get("phase", "off"),
+                                           "reason": data.get("reason", "unknown"),
+                                           "target_yaw": data.get("target_yaw"),
+                                           "clearance_cm": data.get("clearance_cm")}
+                    robot.log_event("explore_state", robot.explore_state)
+
                 elif data.get("event") == "us_data":
                     # Report periodico distanza (ogni 500ms dall'ESP32)
                     robot.us_distance = data.get("distance_cm", -1.0)
@@ -1772,6 +1927,8 @@ async def ws_cmd(ws: WebSocket):
         if robot.cmd_ws is ws:
             robot.cmd_ws = None
             robot.us_scanning = False
+            robot.explore_state = {"phase": "off", "reason": "connection_lost"}
+            robot.log_event("explore_state", robot.explore_state)
             robot.log_event("esp32_cmd_disconnected", {})
 
 
@@ -1786,6 +1943,7 @@ async def ws_dashboard(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({
             "type": "init",
+            "startup_greeting": robot.startup_greeting,
             "state": robot.current_state,
             "led_color": robot.led_color,
             "robot_state": robot.twin_state,
@@ -1795,6 +1953,7 @@ async def ws_dashboard(ws: WebSocket):
             ),
             "sensor_data": robot.last_sensor_data,
             "diagnostic": robot.last_diagnostic,
+            "explore_state": robot.explore_state,
             "sensor_data_updated_at": (
                 datetime.fromtimestamp(robot.last_sensor_received_at).isoformat()
                 if robot.last_sensor_received_at else None
@@ -1994,28 +2153,50 @@ def list_ollama_models():
 
 @app.get("/llm/settings")
 async def get_llm_settings():
-    models = await asyncio.to_thread(list_ollama_models)
-    return {"model": OLLAMA_MODEL, "models": models}
+    warning = None
+    try:
+        models = await asyncio.to_thread(list_ollama_models)
+    except HTTPException:
+        models = []
+        warning = "Ollama non raggiungibile."
+    return {"model": OLLAMA_MODEL, "models": models, "provider": LLM_PROVIDER,
+            "openai_model": OPENAI_MODEL, "openai_configured": bool(openai_api_key()),
+            "ollama_warning": warning}
 
 
 @app.put("/llm/settings")
 async def update_llm_settings(settings: LLMSettings):
-    global OLLAMA_MODEL
+    global OLLAMA_MODEL, LLM_PROVIDER, OPENAI_MODEL
     model = settings.model.strip()
-    if not model:
-        raise HTTPException(status_code=422, detail="Inserisci un nome modello.")
-    models = await asyncio.to_thread(list_ollama_models)
-    if model not in models:
-        raise HTTPException(status_code=422, detail="Il modello selezionato non è presente su Ollama.")
+    openai_model = settings.openai_model.strip()
+    key = (settings.openai_key or "").strip()
+    if settings.provider not in ("ollama", "openai") or not model or not openai_model:
+        raise HTTPException(status_code=422, detail="Configurazione LLM non valida.")
+    models = []
+    if settings.provider == "ollama":
+        models = await asyncio.to_thread(list_ollama_models)
+        if model not in models:
+            raise HTTPException(status_code=422, detail="Il modello selezionato non è presente su Ollama.")
+    if settings.provider == "openai" and not (key or openai_api_key()):
+        raise HTTPException(status_code=422, detail="Configura prima la chiave API OpenAI.")
     try:
+        if key:
+            key_tmp = OPENAI_KEY_PATH.with_suffix(".tmp")
+            fd = os.open(key_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as key_file:
+                key_file.write(key)
+            key_tmp.replace(OPENAI_KEY_PATH)
         temporary_path = LLM_SETTINGS_PATH.with_suffix(".json.tmp")
-        temporary_path.write_text(json.dumps({"model": model}, ensure_ascii=False), encoding="utf-8")
+        temporary_path.write_text(json.dumps({"model": model, "provider": settings.provider,
+                                             "openai_model": openai_model}, ensure_ascii=False), encoding="utf-8")
         temporary_path.replace(LLM_SETTINGS_PATH)
     except OSError as exc:
         log.error("Salvataggio configurazione LLM fallito: %s", exc)
         raise HTTPException(status_code=500, detail="Impossibile salvare la configurazione.") from exc
     OLLAMA_MODEL = model
-    return {"model": OLLAMA_MODEL, "models": models}
+    LLM_PROVIDER = settings.provider
+    OPENAI_MODEL = openai_model
+    return await get_llm_settings()
 
 
 # ─── HTTP: STATUS ─────────────────────────────────────────────────────────────

@@ -1,5 +1,15 @@
 # Monty - ESP32-S3 Robot with Voice Assistant
 
+## Esplorazione autonoma
+
+Nel tab **Esplorazione** si può avviare, mettere in pausa, riprendere o arrestare una missione. Il firmware esegue scansioni 360°, seleziona un passaggio con spazio misurato e avanza per brevi tratti, rivalutando la direzione. La missione termina dopo 3 minuti dall’avvio, inclusa l’eventuale pausa. Il registro nel tab mostra le decisioni e i motivi di arresto della sessione della dashboard.
+
+Per una scansione singola, arrestare la missione e usare **Scan 360°**. Durante la missione i comandi di movimento manuale e Follow sono riservati all’autonomia. Il pulsante di arresto generale resta disponibile.
+
+Il firmware arresta la missione in caso di inclinazione, caduta, contatto, perdita della connessione al server o dati IMU non aggiornati. In avanzamento controlla anche la distanza frontale. Il sensore frontale non rileva tutti gli ostacoli laterali o i dislivelli. Provare inizialmente su un piano libero da scale, con il robot sorvegliato. La direzione positiva dello yaw deve corrispondere alla rotazione a destra, come nella scansione esistente.
+
+Per usare questa funzione aggiornare il firmware ESP32-S3, il server e la dashboard insieme.
+
 A conversational robot based on ESP32-S3 with voice control, animated eye display, and local AI integration.
 
 ## 🎯 Features

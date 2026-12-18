@@ -103,3 +103,8 @@ def get_skills_prompt_section() -> str:
 def get_registered_skills() -> list[str]:
     """Restituisce la lista dei nomi delle skill registrate."""
     return list(_SKILLS.keys())
+
+
+def get_skill_definitions() -> list[BaseSkill]:
+    """Restituisce le skill registrate per costruire gli strumenti del modello."""
+    return list(_SKILLS.values())

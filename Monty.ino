@@ -481,6 +481,7 @@ const char* motorDirectionName(MotorDirection direction);
 // Bumper state
 volatile bool bumperLeftHit  = false;
 volatile bool bumperRightHit = false;
+volatile bool bumperRecoveryActive = false;
 volatile uint32_t lastBumperLeftMs  = 0;
 volatile uint32_t lastBumperRightMs = 0;
 
@@ -539,6 +540,8 @@ void wsCmdEvent(WStype_t type, uint8_t* payload, size_t length);
 
 EyeExpression parseExpression(const char* str);
 
+#include "exploration.h"
+
 
 
 // ─── SETUP ───────────────────────────────────────────────────────────────────
@@ -563,6 +566,7 @@ void setup() {
 
   setupSensors();    // Wire.begin(17, 18) — bus 0, 400kHz
   setupUltrasonic(); // Wire1_US.begin(9, 10) — bus 1, 100kHz
+  exploreMutex = xSemaphoreCreateMutex();
 
 
   #if (configUSE_TRACE_FACILITY == 1) && (configGENERATE_RUN_TIME_STATS == 1)
@@ -1304,6 +1308,7 @@ bool requestUsScan() {
   if (accepted) {
     usState.mode = US_MODE_MONITOR;
     usState.scanCancelRequested = false;
+    usState.scanComplete = false;
     usState.scanRequested = true;
   }
   xSemaphoreGive(usMutex);
@@ -1313,7 +1318,10 @@ bool requestUsScan() {
 bool cancelUsScan() {
   xSemaphoreTake(usMutex, portMAX_DELAY);
   bool active = usState.scanRequested || usState.scanInProgress;
-  if (active) usState.scanCancelRequested = true;
+  if (active) {
+    usState.scanCancelRequested = true;
+    motorStop();
+  }
   xSemaphoreGive(usMutex);
   return active;
 }
@@ -1386,21 +1394,28 @@ void usScan360() {
       // La scansione procede di US_SCAN_STEP_DEG in senso crescente,
       // quindi non serve mai invertire: niente oscillazioni.
       float yawAtStepStart = imuYawDeg;
-      motorTurnRight(190);  
+      xSemaphoreTake(usMutex, portMAX_DELAY);
+      cancelled = usState.scanCancelRequested;
+      if (!cancelled) {
+        motorTurnRight(190);
+        motorStopTime = millis() + 2000;
+      }
+      xSemaphoreGive(usMutex);
+      if (cancelled) break;
 
       // Attendi di aver percorso US_SCAN_STEP_DEG gradi (con timeout)
       uint32_t rotStart = millis();
       while (millis() - rotStart < 2000) {   // max 2s per step
           xSemaphoreTake(usMutex, portMAX_DELAY);
-          cancelled = usState.scanCancelRequested;
+          cancelled = usState.scanCancelRequested || !wsCmdConnected;
           xSemaphoreGive(usMutex);
           if (cancelled) break;
           // Quanto abbiamo ruotato dall'inizio dello step (sempre verso destra)
           float travelled = imuYawDeg - yawAtStepStart;
           // Gestione del wrap: girando a destra lo yaw cresce; se "scende"
           // significa che ha attraversato il punto 360°→0°
-          while (travelled < 0.0f) travelled += 360.0f;
-          while (travelled >= 360.0f) travelled -= 360.0f;
+          while (travelled < -180.0f) travelled += 360.0f;
+          while (travelled > 180.0f) travelled -= 360.0f;
 
           // Uscita quando ha percorso lo step 
           if (travelled >= (US_SCAN_STEP_DEG)) {
@@ -1409,6 +1424,7 @@ void usScan360() {
           vTaskDelay(pdMS_TO_TICKS(10));
       }
       motorStop();
+      if (millis() - rotStart >= 2000) cancelled = true;
       if (cancelled) break;
       vTaskDelay(pdMS_TO_TICKS(US_SCAN_SETTLE_MS));
     }
@@ -1559,6 +1575,7 @@ void taskUltrasonic(void* param) {
   for (;;) {
     uint32_t now = millis();
     
+    exploreTick(0, false);
     // ── Controlla se è richiesta una scansione ───────────────────────────
     bool doScan = false;
     xSemaphoreTake(usMutex, portMAX_DELAY);
@@ -1571,6 +1588,9 @@ void taskUltrasonic(void* param) {
     
     if (doScan) {
       usScan360();
+      memset(distHistory, 0, sizeof(distHistory));
+      validReadings = 0;
+      histIdx = 0;
       continue;  // Dopo la scansione, riprendi il loop normale
     }
     
@@ -1607,6 +1627,7 @@ void taskUltrasonic(void* param) {
       UltrasonicMode currentMode = usState.mode;
       xSemaphoreGive(usMutex);
       
+      exploreTick(rawDist, true);
       // ── Logica in base alla modalità ───────────────────────────────────
       switch (currentMode) {
         case US_MODE_MONITOR:
@@ -2103,6 +2124,19 @@ void handleCommand(const char* json) {
   // MOTORI
   // ══════════════════════════════════════════════════════════════════════════
 
+  else if (strcmp(cmd, "explore_control") == 0) {
+    const char* action = doc["params"]["action"] | "";
+    exploreCommand(action);
+    enqueueCmdMessage("{\"ack\":\"explore_control\"}");
+    return;
+  }
+  else if ((strcmp(cmd, "move_forward") == 0 || strcmp(cmd, "move_backward") == 0 ||
+       strcmp(cmd, "turn_left") == 0 || strcmp(cmd, "turn_right") == 0) &&
+      (exploreOwnsMotion() || usState.scanRequested || usState.scanInProgress)) {
+    enqueueCmdMessage("{\"event\":\"move_blocked\",\"reason\":\"motion_busy\"}");
+    return;
+  }
+
   // ── move_forward ──────────────────────────────────────────────────────────
   else if (strcmp(cmd, "move_forward") == 0) {
     uint8_t speed = doc["params"]["speed"].as<uint8_t>();
@@ -2157,6 +2191,7 @@ void handleCommand(const char* json) {
 
   // ── stop ──────────────────────────────────────────────────────────────────
   else if (strcmp(cmd, "stop") == 0) {
+    exploreCommand("stop");
     cancelUsScan();
     motorStop();
     enqueueCmdMessage("{\"ack\":\"stop\"}");
@@ -2266,6 +2301,10 @@ void handleCommand(const char* json) {
   // ── us_set_mode ───────────────────────────────────────────────────────────
   // {"cmd":"us_set_mode","params":{"mode":"monitor|follow|scan"}}
   else if (strcmp(cmd, "us_set_mode") == 0) {
+    if (exploreOwnsMotion()) {
+      enqueueCmdMessage("{\"ack\":\"us_set_mode\",\"status\":\"busy\"}");
+      return;
+    }
     const char* modeStr = doc["params"]["mode"].as<const char*>();
     if (modeStr) {
       if (strcmp(modeStr, "scan") == 0) {
@@ -2304,7 +2343,7 @@ void handleCommand(const char* json) {
   // ── us_scan ───────────────────────────────────────────────────────────────
   // {"cmd":"us_scan"} — shortcut per avviare scansione
   else if (strcmp(cmd, "us_scan") == 0) {
-    bool accepted = requestUsScan();
+    bool accepted = !exploreOwnsMotion() && requestUsScan();
     enqueueCmdMessage(accepted ? "{\"ack\":\"us_scan\",\"status\":\"started\"}"
                                : "{\"ack\":\"us_scan\",\"status\":\"busy\"}");
   }
@@ -2383,6 +2422,10 @@ void handleCommand(const char* json) {
   // ── us_stop_follow ────────────────────────────────────────────────────────
   // {"cmd":"us_stop_follow"} — ferma follow-me e torna a monitor
   else if (strcmp(cmd, "us_stop_follow") == 0) {
+    if (exploreOwnsMotion()) {
+      enqueueCmdMessage("{\"ack\":\"us_stop_follow\",\"status\":\"busy\"}");
+      return;
+    }
     xSemaphoreTake(usMutex, portMAX_DELAY);
     usState.mode = US_MODE_MONITOR;
     usState.followActive = false;
@@ -2394,6 +2437,10 @@ void handleCommand(const char* json) {
   // ── us_calibrate_yaw ──────────────────────────────────────────────────────
   // {"cmd":"us_calibrate_yaw"} — resetta lo yaw a 0 (posizione corrente = nord)
   else if (strcmp(cmd, "us_calibrate_yaw") == 0) {
+    if (exploreOwnsMotion() || usState.scanRequested || usState.scanInProgress) {
+      enqueueCmdMessage("{\"ack\":\"us_calibrate_yaw\",\"status\":\"busy\"}");
+      return;
+    }
     imuYawDeg = 0.0f;
     enqueueCmdMessage("{\"ack\":\"us_calibrate_yaw\",\"yaw\":0}");
     Serial.println("[US] Yaw resettato a 0°.");
@@ -2886,6 +2933,7 @@ void taskMotorWatchdog(void* param) {
   Serial.println("[MOT Task] Avviato.");
 
   for (;;) {
+    exploreWatchdog();
     if (motorsRunning) {
       // Check timeout durata
       if (motorStopTime > 0 && millis() >= motorStopTime) {
@@ -2935,6 +2983,14 @@ void taskBumperMonitor(void* param) {
       lastBumperLeftMs = now;
       Serial.println("[BUMP] LEFT premuto!");
 
+      // Durante l'esplorazione il contatto termina la missione.
+      if (explorePhysicalStop("bumper")) {
+        if (wsCmdConnected) enqueueCmdMessage("{\"event\":\"bumper_hit\",\"side\":\"left\"}");
+        lastLeft = curLeft; lastRight = curRight;
+        vTaskDelay(pdMS_TO_TICKS(10));
+        continue;
+      }
+      bumperRecoveryActive = true;
       // Stop immediato
       motorStop();
 
@@ -2944,6 +3000,7 @@ void taskBumperMonitor(void* param) {
       motorTurnRight(150);
       vTaskDelay(pdMS_TO_TICKS(400));
       motorStop();
+      bumperRecoveryActive = false;
 
       // LED flash rosso
       ledFlash(255, 0, 0, 2000);
@@ -2959,6 +3016,14 @@ void taskBumperMonitor(void* param) {
       lastBumperRightMs = now;
       Serial.println("[BUMP] RIGHT premuto!");
 
+      // Durante l'esplorazione il contatto termina la missione.
+      if (explorePhysicalStop("bumper")) {
+        if (wsCmdConnected) enqueueCmdMessage("{\"event\":\"bumper_hit\",\"side\":\"right\"}");
+        lastLeft = curLeft; lastRight = curRight;
+        vTaskDelay(pdMS_TO_TICKS(10));
+        continue;
+      }
+      bumperRecoveryActive = true;
       // Stop immediato
       motorStop();
 
@@ -2968,6 +3033,7 @@ void taskBumperMonitor(void* param) {
       motorTurnLeft(150);
       vTaskDelay(pdMS_TO_TICKS(400));
       motorStop();
+      bumperRecoveryActive = false;
 
       // LED flash rosso
       ledFlash(255, 0, 0, 2000);

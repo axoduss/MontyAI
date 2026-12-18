@@ -35,3 +35,6 @@ test.html
 uvicorn
 
 ```
+# OpenAI API key stored by the dashboard
+.openai_key
+.openai_key.tmp

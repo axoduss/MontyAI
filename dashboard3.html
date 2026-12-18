@@ -639,6 +639,20 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
     <!-- 5 · ESPLORAZIONE -->
     <section class="view" id="view-esplora">
       <div class="view-head"><h2>Esplorazione</h2><p>Mappa dell'ambiente, orientamento e modalità autonome.</p></div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><div class="card-title">Esplorazione autonoma</div><span class="us-mode-badge monitor" id="explore-phase">FERMA</span></div>
+        <p class="sub">Monty scansiona, sceglie un passaggio e avanza per brevi tratti. La missione termina dopo 3 minuti.</p>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="explore-start" onclick="controlExplore('start')">▶ Avvia</button>
+          <button class="btn" id="explore-pause" onclick="controlExplore('pause')" disabled>Ⅱ Pausa</button>
+          <button class="btn" id="explore-resume" onclick="controlExplore('resume')" disabled>Riprendi</button>
+          <button class="btn btn-danger" id="explore-stop" onclick="controlExplore('stop')" disabled>■ Arresto</button>
+        </div>
+        <p class="sub" id="explore-reason" role="status" aria-live="polite">In attesa di stato dal robot.</p>
+        <div class="sub">Registro decisioni</div>
+        <ol id="explore-log" style="max-height:160px;overflow:auto;margin:6px 0;padding-left:22px;font-size:12px"></ol>
+        <p class="sub">Usare su un piano libero da scale e dislivelli. Monty non dispone di sensori verso il basso. Per una scansione singola, arrestare prima la missione e usare Scan 360°.</p>
+      </div>
       <div class="cols">
         <div class="card">
           <div class="card-head"><div class="card-title">Radar 360°</div><span style="font-size:11px;color:var(--text-dim)" id="scan-status">Nessuna scansione</span></div>
@@ -695,8 +709,22 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
         <div style="display:flex;flex-direction:column;gap:16px;min-width:0">
         <div class="card">
           <div class="card-title">Modello LLM</div>
-          <label for="llm-model" class="sub">Modello Ollama</label>
-          <select class="input" id="llm-model" onchange="document.getElementById('llm-save').disabled = !this.value" disabled><option value="">Caricamento modelli…</option></select>
+          <label for="llm-provider" class="sub">Provider</label>
+          <select class="input" id="llm-provider" onchange="updateLlmProvider()">
+            <option value="ollama">Ollama · locale</option><option value="openai">OpenAI · API</option>
+          </select>
+          <div id="ollama-fields">
+            <label for="llm-model" class="sub">Modello Ollama</label>
+            <select class="input" id="llm-model" onchange="updateLlmProvider()" disabled><option value="">Caricamento modelli…</option></select>
+          </div>
+          <div id="openai-fields" hidden>
+            <label for="openai-model" class="sub">Modello OpenAI</label>
+            <input class="input" id="openai-model" type="text" maxlength="200" placeholder="gpt-4.1-mini" oninput="updateLlmProvider()">
+            <label for="openai-key" class="sub">Chiave API OpenAI</label>
+            <input class="input" id="openai-key" type="password" autocomplete="new-password" placeholder="Lascia vuoto per mantenere la chiave" oninput="updateLlmProvider()">
+            <span class="sub" id="openai-key-status"></span>
+            <p class="sub">Le richieste vengono inviate a OpenAI e possono comportare costi API.</p>
+          </div>
           <div class="btn-row">
             <button class="btn btn-primary" id="llm-save" onclick="saveLlmSettings()">Salva modello</button>
             <button class="btn" onclick="loadLlmSettings()">Ricarica</button>
@@ -860,6 +888,8 @@ async function saveAudioSettings() {
 
 let llmLoadVersion = 0;
 let llmSaving = false;
+let llmCurrentModel = 'gemma4:e4b';
+let llmKeyConfigured = false;
 
 function llmSettingsUrl() {
   const url = new URL(document.getElementById('ws-host').value);
@@ -870,63 +900,76 @@ function llmSettingsUrl() {
   return url.toString();
 }
 
+function updateLlmProvider() {
+  const provider = document.getElementById('llm-provider').value;
+  document.getElementById('ollama-fields').hidden = provider !== 'ollama';
+  document.getElementById('openai-fields').hidden = provider !== 'openai';
+  const valid = provider === 'ollama'
+    ? Boolean(document.getElementById('llm-model').value)
+    : Boolean(document.getElementById('openai-model').value.trim() &&
+        (llmKeyConfigured || document.getElementById('openai-key').value.trim()));
+  document.getElementById('llm-save').disabled = llmSaving || !valid;
+}
+
+function displayLlmSettings(settings) {
+  llmCurrentModel = settings.model;
+  llmKeyConfigured = Boolean(settings.openai_configured);
+  document.getElementById('llm-provider').value = settings.provider;
+  document.getElementById('openai-model').value = settings.openai_model;
+  document.getElementById('openai-key').value = '';
+  document.getElementById('openai-key-status').textContent = llmKeyConfigured ? 'Chiave configurata' : 'Chiave da configurare';
+  const select = document.getElementById('llm-model');
+  select.replaceChildren(...settings.models.map(model => new Option(model, model)));
+  if (settings.models.includes(settings.model)) select.value = settings.model;
+  else {
+    select.prepend(new Option('Seleziona un modello', ''));
+    select.value = '';
+  }
+  select.disabled = !settings.models.length;
+  updateLlmProvider();
+}
+
 async function loadLlmSettings() {
   if (llmSaving) return;
   const version = ++llmLoadVersion;
   const feedback = document.getElementById('llm-feedback');
-  const select = document.getElementById('llm-model');
-  const button = document.getElementById('llm-save');
-  select.disabled = true;
-  button.disabled = true;
+  document.getElementById('llm-save').disabled = true;
   feedback.textContent = 'Caricamento…';
   try {
     const response = await fetch(llmSettingsUrl());
     if (!response.ok) throw new Error(await settingsResponseError(response));
     const settings = await response.json();
     if (version !== llmLoadVersion) return;
-    select.replaceChildren(...settings.models.map(model => new Option(model, model)));
-    if (settings.models.includes(settings.model)) {
-      select.value = settings.model;
-      feedback.textContent = 'Modello attivo';
-    } else {
-      select.prepend(new Option('Seleziona un modello', ''));
-      select.value = '';
-      feedback.textContent = settings.models.length ? `Modello attivo assente: ${settings.model}` : 'Nessun modello presente su Ollama';
-    }
-    select.disabled = !settings.models.length;
-    button.disabled = !select.value;
+    displayLlmSettings(settings);
+    feedback.textContent = settings.ollama_warning || ('Provider attivo: ' + settings.provider);
   } catch (error) {
-    if (version !== llmLoadVersion) return;
-    select.replaceChildren(new Option('Modelli non disponibili', ''));
-    feedback.textContent = error.message || 'Impossibile leggere i modelli Ollama.';
+    if (version === llmLoadVersion) feedback.textContent = error.message || 'Impossibile leggere la configurazione.';
   }
 }
 
 async function saveLlmSettings() {
   if (llmSaving) return;
-  const select = document.getElementById('llm-model');
-  const model = select.value;
+  const provider = document.getElementById('llm-provider').value;
+  const model = provider === 'ollama' ? document.getElementById('llm-model').value : llmCurrentModel;
+  const openai_model = document.getElementById('openai-model').value.trim();
+  const openai_key = document.getElementById('openai-key').value.trim();
   const feedback = document.getElementById('llm-feedback');
-  if (!model) { feedback.textContent = 'Inserisci un nome modello.'; return; }
-  const button = document.getElementById('llm-save');
+  if (!model || !openai_model) { feedback.textContent = 'Seleziona un modello valido.'; return; }
   llmSaving = true;
   ++llmLoadVersion;
-  select.disabled = true;
-  button.disabled = true;
+  updateLlmProvider();
   feedback.textContent = 'Salvataggio…';
   try {
     const response = await fetch(llmSettingsUrl(), {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model })
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider, model, openai_model, openai_key })
     });
     if (!response.ok) throw new Error(await settingsResponseError(response));
-    const settings = await response.json();
-    select.replaceChildren(...settings.models.map(name => new Option(name, name)));
-    select.value = settings.model;
-    if (settings.model !== model) throw new Error('Il modello attivo è diverso da quello richiesto.');
-    feedback.textContent = 'Modello salvato e attivo';
+    displayLlmSettings(await response.json());
+    feedback.textContent = 'Configurazione LLM salvata';
   } catch (error) {
     feedback.textContent = error.message || 'Salvataggio non riuscito.';
-  } finally { button.disabled = false; select.disabled = false; llmSaving = false; }
+  } finally { llmSaving = false; updateLlmProvider(); }
 }
 
 // ─── STATO ───────────────────────────────────────────
@@ -951,6 +994,7 @@ let usMode = 'monitor';
 let usScanning = false;
 let scanPending = false;
 let scanStopping = false;
+let explorePhase = 'off';
 let scanPendingTimer;
 let usScanProgress = 0;
 let usScanData = [];       // [{a: angolo, d: distanza}, ...]
@@ -1061,7 +1105,9 @@ function handleMessage(data) {
 
   // Init
   if (type === 'init') {
+    showStartupGreeting(data.startup_greeting);
     updateState(data.state || 'idle');
+    if (data.explore_state) updateExploreState(data.explore_state, false);
     if (data.robot_state && Object.keys(data.robot_state).length) {
       renderRobotState(data.robot_state, data.robot_state_updated_at);
     } else if (data.led_color) {
@@ -1096,6 +1142,7 @@ function handleMessage(data) {
   }
 
   // Aggiornamenti
+  if (type === 'explore_state') updateExploreState(data, true);
   if (type === 'command_sent') showCommandPending(data);
   if (type === 'esp32_ack') showCommandAck(data);
   if (type === 'move_blocked') setCommandFeedback(`Bloccato: ${data.reason || 'movimento'}`, 'error');
@@ -1113,6 +1160,7 @@ function handleMessage(data) {
     addChatMessage('bot', data.text, data.emotion);
     if (data.intermediate) setChatTyping(true);
   }
+  if (type === 'startup_greeting') showStartupGreeting(data);
   if (type === 'state_change' && data.state === 'idle') setChatTyping(false);
   if (type === 'esp32_audio_connected')      { setDotState('dot-audio', true);  document.getElementById('st-esp-audio').textContent = 'OK'; }
   if (type === 'esp32_audio_disconnected')   { setDotState('dot-audio', false); document.getElementById('st-esp-audio').textContent = '—'; }
@@ -1713,8 +1761,8 @@ function updateUsModeBadge(mode) {
   document.getElementById('us-btn-monitor').className = 'btn' + (displayMode === 'monitor' ? ' btn-primary' : '');
   document.getElementById('us-btn-follow').className = 'btn' + (displayMode === 'follow' ? ' btn-primary' : '');
   document.getElementById('us-btn-scan').className = 'btn' + (displayMode === 'scan' ? ' btn-primary' : '');
-  document.getElementById('us-btn-scan').disabled = usScanning || scanPending;
-  document.getElementById('scan-start-btn').disabled = usScanning || scanPending;
+  document.getElementById('us-btn-scan').disabled = usScanning || scanPending || explorePhase !== 'off';
+  document.getElementById('scan-start-btn').disabled = usScanning || scanPending || explorePhase !== 'off';
   document.getElementById('us-btn-scan').setAttribute('aria-pressed', String(usScanning));
   document.getElementById('scan-start-btn').setAttribute('aria-pressed', String(usScanning));
   const stop = document.getElementById('scan-stop-btn');
@@ -1748,6 +1796,44 @@ function handleAnticollision(data) {
   setTimeout(() => {
     if (usDistance > 20) distEl.className = 'us-distance-display clear';
   }, 2000);
+}
+
+// ─── ESPLORAZIONE AUTONOMA ────────────────────────────
+const explorePhases = { off: 'FERMA', scan: 'SCANSIONE', align: 'SVOLTA', drive: 'AVANZA', paused: 'IN PAUSA' };
+const exploreReasons = {
+  scan_requested: 'Richiesta scansione', direction_selected: 'Direzione selezionata',
+  driving: 'Avanzamento', reassess: 'Nuova valutazione', front_not_clear: 'Spazio frontale insufficiente',
+  stop_requested: 'Arresto richiesto', paused_by_user: 'Pausa richiesta',
+  start_unavailable: 'Avvio non disponibile. Verificare connessione, sensori e modalità attiva.',
+  scan_interrupted: 'Scansione interrotta', no_clear_direction: 'Nessun passaggio sufficientemente libero',
+  forward_blocked: 'Avanzamento bloccato', turn_timeout: 'Rotazione scaduta',
+  connection_lost: 'Connessione al robot persa', imu_stale: 'Dati IMU non aggiornati',
+  unstable: 'Inclinazione o caduta rilevata', mission_timeout: 'Durata massima raggiunta',
+  distance_stale: 'Dati ultrasuoni non aggiornati', bumper: 'Contatto con ostacolo'
+};
+function updateExploreState(data, record) {
+  explorePhase = Object.hasOwn(explorePhases, data.phase) ? data.phase : 'off';
+  const label = explorePhases[explorePhase];
+  const reason = exploreReasons[data.reason] || 'Stato non disponibile';
+  document.getElementById('explore-phase').textContent = label;
+  const detail = data.reason === 'direction_selected' && Number.isFinite(data.clearance_cm)
+    ? ` · spazio ${Math.round(data.clearance_cm)} cm` : '';
+  document.getElementById('explore-reason').textContent = reason + detail;
+  document.getElementById('explore-start').disabled = explorePhase !== 'off';
+  document.getElementById('explore-pause').disabled = !['scan', 'align', 'drive'].includes(explorePhase);
+  document.getElementById('explore-resume').disabled = explorePhase !== 'paused';
+  document.getElementById('explore-stop').disabled = explorePhase === 'off';
+  updateUsModeBadge(usMode);
+  if (record) {
+    const list = document.getElementById('explore-log');
+    const item = document.createElement('li');
+    item.textContent = new Date().toLocaleTimeString('it-IT') + ' · ' + label + ' · ' + reason + detail;
+    list.prepend(item);
+    while (list.children.length > 50) list.lastElementChild.remove();
+  }
+}
+function controlExplore(action) {
+  sendManualCmd({ cmd: 'explore_control', params: { action } });
 }
 
 // ─── SCANSIONE 360° ───────────────────────────────────
@@ -1984,7 +2070,7 @@ function setUsMode(mode) {
 }
 
 function startScan() {
-  if (usScanning || scanPending) return;
+  if (usScanning || scanPending || explorePhase !== 'off') return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     log('error', 'Non connesso!');
     return;
@@ -2354,6 +2440,14 @@ const chatEmotions = {
   sleepy:'😴', thinking:'🤔', love:'😍', wink:'😉', skeptical:'🤨',
   excited:'🤩', confused:'😕'
 };
+
+let lastStartupGreetingId = null;
+function showStartupGreeting(greeting) {
+  if (!greeting || typeof greeting.text !== 'string' || !greeting.text.trim()) return;
+  if (greeting.id && greeting.id === lastStartupGreetingId) return;
+  lastStartupGreetingId = greeting.id || null;
+  addChatMessage('bot', greeting.text, greeting.emotion);
+}
 
 function setChatTyping(visible) {
   const existing = document.getElementById('chat-typing');
