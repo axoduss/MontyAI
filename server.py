@@ -36,6 +36,7 @@ from monty_profile import apply_profile_updates, load_profile_context
 from skills import (execute_skill, format_skill_result, get_skills_prompt_section,
                     get_skill_definitions)
 from monty_llm import build_tools, convert_calls
+from skills.calendar_skill import calendar_speech
 
 # ─── LOGGING ─────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -204,6 +205,12 @@ averlo validato. Se non c'è nulla di durevole da ricordare, ometti i metadati.
 Per eseguire azioni o leggere dati usa gli strumenti disponibili. Scegli solo
 gli strumenti necessari alla richiesta. Per una conversazione rispondi direttamente.
 Quando si chiede un colore LED senza indice, applicalo a tutti i LED.
+Usa get_current_datetime solo per la data o l'ora attuali.
+Per "quanti giorni mancano a Natale?" usa get_days_until con target "Natale".
+Per altre date future usa get_days_until con la data richiesta. Per una frase
+incompleta usa il contesto recente se è chiaro, altrimenti chiedi un chiarimento.
+Rispondi alla richiesta più recente. Le azioni già svolte nella cronologia
+non vanno ripetute senza una nuova richiesta.
 Quando hai una risposta finale, restituisci un oggetto JSON con "speech" (massimo
 due frasi) ed "emotion" (uno di {_EMOTIONS_STR}). Non inserire comandi nel JSON.
 Gli eventi recenti forniti come contesto sono cronaca, non richieste da eseguire.
@@ -253,8 +260,24 @@ class RobotState:
         self.us_yaw: float = 0.0                 # heading corrente dal IMU
         self.last_us_broadcast: float = 0        # timestamp ultimo broadcast US        
         self.pending_profile_events: list[str] = []
+        self.dialogue_history: list[dict] = []
+        self.dialogue_updated_at = 0.0
         self.startup_greeting_started = False
         self.startup_greeting: Optional[dict] = None
+
+    def recent_dialogue(self):
+        if time.monotonic() - self.dialogue_updated_at > 300:
+            return []
+        return list(self.dialogue_history)
+
+    def remember_dialogue(self, user_text, speech):
+        if not speech or not isinstance(speech, str):
+            return
+        history = self.recent_dialogue()
+        history.extend([{"role": "user", "content": user_text[:1000]},
+                        {"role": "assistant", "content": speech[:1000]}])
+        self.dialogue_history = history[-8:]
+        self.dialogue_updated_at = time.monotonic()
 
     def consume_profile_events(self) -> list[str]:
         events = self.pending_profile_events
@@ -505,6 +528,7 @@ async def process_with_llm(
     event_context: Optional[list[str]] = None,
     temperature: float = 0.1,
     allow_tools: bool = True,
+    conversation_history: Optional[list[dict]] = None,
 ) -> dict:
     """Invia testo al provider selezionato e interpreta il JSON."""
     log.info("[LLM] Input: '%s'", text)
@@ -523,8 +547,10 @@ async def process_with_llm(
         if LLM_PROVIDER == "openai":
             raw = await asyncio.to_thread(call_openai, OPENAI_MODEL, system, user_content)
         else:
-            messages = [{"role": "system", "content": system},
-                        {"role": "user", "content": user_content}]
+            messages = [{"role": "system", "content": system}]
+            if native and conversation_history:
+                messages.extend(conversation_history)
+            messages.append({"role": "user", "content": user_content})
             definitions = get_skill_definitions() if native else []
             tools = build_tools(definitions) if native else None
             kwargs = {"tools": tools} if native else {}
@@ -876,7 +902,7 @@ async def _core_pipeline(text: str):
     # ── LLM (prima richiesta) ───────────────────────────────────────────────
     robot.log_event("llm_start", {"input": text})
     recent_events = robot.consume_profile_events()
-    result = await process_with_llm(text, recent_events)
+    result = await process_with_llm(text, recent_events, conversation_history=robot.recent_dialogue())
     native_history = result.pop("_native_history", None)
     robot.log_event("llm_result", {"result": result})
 
@@ -943,7 +969,11 @@ async def _core_pipeline(text: str):
                 f"Rispondi con il solito formato JSON."
             )
 
-            if native_history:
+            if (native_history and len(commands) == 1 and len(skill_outputs) == 1
+                    and skill_outputs[0][0] == "get_days_until"
+                    and skill_outputs[0][1] and skill_outputs[0][1].get("success")):
+                result2 = {"speech": calendar_speech(skill_outputs[0][1]["data"]), "emotion": "neutral"}
+            elif native_history:
                 robot.log_event("llm_followup_start", {"native": True})
                 result2 = await finish_native_tools(native_history, commands, skill_outputs)
             else:
@@ -981,6 +1011,8 @@ async def _core_pipeline(text: str):
     # La dashboard mostra il testo finale, incluso l'eventuale secondo passaggio.
     if speech:
         robot.log_event("dialogue_response", {"text": speech, "emotion": emotion})
+        if LLM_PROVIDER == "ollama":
+            robot.remember_dialogue(text, speech)
     
 
     log.info("[Core Pipeline] emotion=%s, hw_commands=%d, skills=%d, display=%s, speech=%s, music=%s",

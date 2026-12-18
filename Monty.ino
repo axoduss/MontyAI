@@ -302,6 +302,8 @@ QueueHandle_t ttsQueue;
 // Flag per segnale fine TTS dal server
 volatile bool ttsEndReceived = false;
 volatile bool ttsPlaying     = false;
+// Rimane attivo fino allo svuotamento della coda e del DMA dello speaker.
+volatile bool speechPlaybackActive = false;
 
 // ─── Coda per invio audio thread-safe ───────────────────────────────
 typedef struct {
@@ -1808,6 +1810,10 @@ void flushTtsQueue() {
   }
   ttsPlaying = false;
   ttsEndReceived = false;
+  if (speechPlaybackActive) {
+    micEnableAfterMs = millis() + POST_TTS_COOLDOWN_MS;
+    speechPlaybackActive = false;
+  }
   Serial.println("[TTS] Coda svuotata.");
 }
 
@@ -2210,7 +2216,8 @@ void handleCommand(const char* json) {
         flushTtsQueue();
       }
       else if (strcmp(state, "idle") == 0) {
-        setState(IDLE);
+        // Il server può terminare l'invio prima che lo speaker abbia finito.
+        if (!speechPlaybackActive) setState(IDLE);
       }
     }
   }
@@ -2219,6 +2226,7 @@ void handleCommand(const char* json) {
   else if (strcmp(cmd, "tts_start") == 0) {
     ttsEndReceived = false;
     ttsPlaying = true;
+    speechPlaybackActive = true;
     setState(SPEAKING);
     if (!userLedPermanent && ledEffect == LED_FX_NONE) userLedOverride = false;
 
@@ -2571,7 +2579,7 @@ void taskMic(void* param) {
   for (;;) {
     // Non ascoltare se stiamo riproducendo TTS o elaborando
     RobotState currentState = getState();  // accesso thread-safe
-    if (currentState == SPEAKING || currentState == PROCESSING) {
+    if (speechPlaybackActive || currentState == SPEAKING || currentState == PROCESSING) {
       // Se eravamo in ascolto, resetta
       if (inSpeech) {
         inSpeech = false;
@@ -2713,7 +2721,7 @@ void taskSpeaker(void* param) {
       // Coda vuota — controlliamo se il TTS è finito
       RobotState currentState = getState(); 
 
-      if (currentState == SPEAKING) {
+      if (speechPlaybackActive) {
       //if (currentState == SPEAKING || currentState == PLAYING_MUSIC) {
         // Fine TTS solo se:
         //   1. Il server ha inviato tts_end E la coda è vuota
@@ -2739,10 +2747,9 @@ void taskSpeaker(void* param) {
 
           // *** COOLDOWN: blocca il microfono per evitare che senta l'eco ***
           micEnableAfterMs = millis() + POST_TTS_COOLDOWN_MS;
-          vTaskDelay(pdMS_TO_TICKS(POST_TTS_COOLDOWN_MS)); // Altra pausa
+          speechPlaybackActive = false;
           Serial.printf("[SPK] TTS completato. Mic cooldown %dms.\n", POST_TTS_COOLDOWN_MS);
-                    
-          setState(IDLE);
+          if (getState() == SPEAKING) setState(IDLE);
         }
       }
     }
