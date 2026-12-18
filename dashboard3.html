@@ -72,6 +72,7 @@ body{font-family:var(--sans);color:var(--text);font-size:14px;min-height:100vh;
 .btn:hover{border-color:var(--accent);color:var(--accent);background:rgba(124,156,255,.08)}
 .btn-primary{background:var(--accent);border-color:var(--accent);color:#0b1020}
 .btn-primary:hover{background:#94afff;color:#0b1020}
+#us-btn-scan[aria-pressed="true"],#scan-start-btn[aria-pressed="true"]{box-shadow:0 0 14px var(--accent);opacity:1;cursor:default}
 .btn-danger{border-color:rgba(255,92,122,.5);color:var(--accent2)}
 .btn-danger:hover{background:rgba(255,92,122,.12);border-color:var(--accent2);color:var(--accent2)}
 .btn-row{display:flex;gap:8px;flex-wrap:wrap}
@@ -126,6 +127,20 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
 @keyframes fall{50%{transform:translateY(20px);opacity:.5}}
 
 /* ── DIALOGO ── */
+.chat-card{display:flex;flex-direction:column;gap:14px}
+.chat-history{display:flex;flex-direction:column;gap:12px;min-height:240px;height:clamp(280px,55vh,700px);overflow-y:auto;padding:12px;background:rgba(0,0,0,.18);border:1px solid var(--border);border-radius:14px}
+.chat-empty{margin:auto;color:var(--text-dim);text-align:center}
+.chat-message{max-width:min(82%,640px);display:flex;flex-direction:column;gap:4px;align-self:flex-end;align-items:flex-end;overflow-wrap:anywhere}
+.chat-message.bot{align-self:flex-start;align-items:flex-start}
+.chat-meta{font-size:11px;color:var(--text-dim);padding:0 4px}
+.chat-message .bubble{white-space:pre-wrap}
+.chat-message.bot .bubble{background:rgba(124,156,255,.13);border:1px solid rgba(124,156,255,.3)}
+.chat-typing .bubble{display:flex;align-items:center;gap:5px;min-height:38px}
+.chat-typing .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);animation:chat-dot 1.2s ease-in-out infinite}
+.chat-typing .dot:nth-child(2){animation-delay:.15s}
+.chat-typing .dot:nth-child(3){animation-delay:.3s}
+@keyframes chat-dot{0%,60%,100%{opacity:.35;transform:translateY(0)}30%{opacity:1;transform:translateY(-4px)}}
+@media (prefers-reduced-motion:reduce){.chat-typing .dot{animation:none;opacity:.7}}
 .bubble{border-radius:14px;padding:12px 14px;font-size:13px;line-height:1.5}
 .bubble.user{background:rgba(62,224,143,.08);border:1px solid rgba(62,224,143,.25);color:#bff5d9}
 .bubble.bot{background:rgba(0,0,0,.25);border:1px solid var(--border)}
@@ -370,16 +385,15 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
     <!-- 1 · DIALOGO -->
     <section class="view" id="view-dialogo">
       <div class="view-head"><h2>Dialogo</h2><p>Scrivi a Monty come se gli parlassi: il testo passa all'LLM.</p></div>
-      <div class="card">
-        <div class="text-cmd-row">
-          <input type="text" class="text-cmd-input" id="text-input" placeholder="es. vai avanti e accendi il led verde">
-          <button class="btn btn-primary" onclick="sendTextCmd()">Invia</button>
+      <div class="card chat-card">
+        <div class="chat-history" id="chat-history" role="log" aria-live="polite" aria-label="Conversazione con Monty">
+          <div class="chat-empty" id="chat-empty">La conversazione inizierà qui.</div>
         </div>
+        <form class="text-cmd-row" onsubmit="event.preventDefault(); sendTextCmd()">
+          <input type="text" class="text-cmd-input" id="text-input" placeholder="es. vai avanti e accendi il led verde">
+          <button class="btn btn-primary" type="submit">Invia</button>
+        </form>
         <div id="command-feedback" class="command-feedback" data-status="idle" aria-live="polite">Nessun comando in attesa</div>
-      </div>
-      <div class="cols">
-        <div class="card"><div class="sub">Ultima trascrizione</div><div class="bubble user" id="last-transcript">—</div></div>
-        <div class="card"><div class="sub">Risposta LLM</div><div class="bubble bot"><pre id="last-llm">—</pre></div></div>
       </div>
     </section>
 
@@ -425,8 +439,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
 			<div class="card-head"><div class="card-title">Follow-me</div><span class="follow-pill" id="g-follow-pill">OFF</span></div>
 			<button class="btn follow-toggle" id="g-follow-btn" onclick="toggleFollow()">🚶 Attiva follow-me</button>
 			<div class="slider-row"><label>SPD</label>
-			  <input type="range" min="60" max="255" value="120" id="g-follow-speed" oninput="guidaFollowSpeed(this.value)">
-			  <span class="slider-val" id="g-follow-speed-val">120</span></div>
+			  <input type="range" min="160" max="255" value="200" id="g-follow-speed" oninput="guidaFollowSpeed(this.value)">
+			  <span class="slider-val" id="g-follow-speed-val">200</span></div>
 			<div class="motor-hint">Mantiene ~80 cm · altre opzioni nella scheda Esplorazione</div>
 		  </div>
 			
@@ -489,11 +503,57 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
               <div class="slider-row b"><label>B</label><input type="range" min="0" max="255" value="0" id="sl-b" oninput="updateSlider()"><span class="slider-val" id="sv-b">0</span></div>
             </div>
           </div>
-          <div class="btn-row">
-            <button class="btn btn-primary" onclick="sendLed()">Invia LED</button>
-            <button class="btn" onclick="sendLedRainbow()">🌈 Arcobaleno</button>
-            <button class="btn btn-danger" onclick="sendLedOff()">Off</button>
-          </div>
+			<div class="btn-row">
+			  <button class="btn btn-primary" onclick="sendLed()">💡 Colora tutti</button>
+			  <button class="btn btn-danger" onclick="sendLedOff()">⏻ Spegni</button>
+			  <button class="btn" onclick="sendLedAuto()">↺ Automatico</button>
+			</div>
+
+			<div class="sub">Durata</div>
+			<select class="input" id="led-duration">
+			  <option value="60000" selected>60 secondi</option>
+			  <option value="300000">5 minuti</option>
+			  <option value="0">Permanente</option>
+			</select>
+			<div class="motor-hint" id="led-override-info">Stato automatico</div>
+
+			<div class="sub">Luminosità</div>
+			<div class="slider-row">
+			  <label>LUM</label>
+			  <input type="range" min="5" max="255" value="40" id="sl-led-br" oninput="onLedBrightnessInput()">
+			  <span class="slider-val" id="sv-led-br">40</span>
+			</div>
+
+			<div class="sub">Colora una zona</div>
+			<div class="pill-grid">
+			  <button class="btn" onclick="sendLedZone('existing')">Corpo</button>
+			  <button class="btn" onclick="sendLedZone('left')">Fronte sx</button>
+			  <button class="btn" onclick="sendLedZone('right')">Fronte dx</button>
+			  <button class="btn" onclick="sendLedZone('front')">Fronte</button>
+			</div>
+
+			<div class="sub">Effetti animati</div>
+			<div class="pill-grid">
+			  <button class="btn" onclick="sendLedEffect('rainbow')">🌈 Arcobaleno</button>
+			  <button class="btn" onclick="sendLedEffect('breathe')">🫁 Respiro</button>
+			  <button class="btn" onclick="sendLedEffect('scanner')">🚨 Scanner</button>
+			  <button class="btn" onclick="sendLedEffect('blink')">💡 Lampeggio</button>
+			</div>
+			<div class="slider-row">
+			  <label>VEL</label>
+			  <input type="range" min="1" max="10" value="5" id="sl-led-speed"
+					 oninput="document.getElementById('sv-led-speed').textContent=this.value">
+			  <span class="slider-val" id="sv-led-speed">5</span>
+			</div>
+
+			<div class="sub">Gradiente</div>
+			<div class="text-cmd-row">
+			  <input type="color" id="led-grad-a" value="#ff0040" title="Colore iniziale" style="flex:1;height:38px;cursor:pointer">
+			  <input type="color" id="led-grad-b" value="#0060ff" title="Colore finale" style="flex:1;height:38px;cursor:pointer">
+			  <button class="btn" onclick="sendLedGradient()">Applica</button>
+			</div>
+
+			<div class="motor-hint">Zone, effetti e LED singoli usano il colore scelto sopra · clic su un LED del twin per colorarlo</div>
         </div>
         <div class="card">
           <div class="card-title">🖥️ Display OLED</div>
@@ -513,10 +573,24 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
 			<button class="btn" onclick="sendDisplayCmd('confused')">🤔 Confuso</button>
           </div>
           <div class="sub">Testo</div>
-          <div class="text-cmd-row">
-            <input type="text" class="text-cmd-input" id="display-text-input" placeholder="Testo da mostrare...">
-            <button class="btn btn-primary" onclick="sendDisplayText()">Invia</button>
-          </div>
+			<div style="display:flex;flex-direction:column;gap:6px">
+			  <input type="text" class="text-cmd-input disp-line" id="disp-line1" maxlength="21" placeholder="Riga 1">
+			  <input type="text" class="text-cmd-input disp-line" id="disp-line2" maxlength="21" placeholder="Riga 2">
+			  <input type="text" class="text-cmd-input disp-line" id="disp-line3" maxlength="21" placeholder="Riga 3">
+			  <input type="text" class="text-cmd-input disp-line" id="disp-line4" maxlength="21" placeholder="Riga 4">
+			</div>
+			<div class="slider-row">
+			  <label>SIZE</label>
+			  <input type="range" min="1" max="3" value="1" step="1" id="sl-disp-size" oninput="updateDisplayTextControls()">
+			  <span class="slider-val" id="sv-disp-size">1</span>
+			</div>
+			<div class="slider-row">
+			  <label>DUR</label>
+			  <input type="range" min="1000" max="30000" value="5000" step="500" id="sl-disp-dur" oninput="updateDisplayTextControls()">
+			  <span class="slider-val" id="sv-disp-dur">5.0s</span>
+			</div>
+			<div class="motor-hint" id="disp-text-hint">Size 1: 4 righe × 21 caratteri</div>
+			<button class="btn btn-primary" onclick="sendDisplayText()">Invia testo</button>
           <div class="btn-row">
             <button class="btn btn-danger" onclick="sendDisplayClear()">Clear</button>
             <button class="btn" onclick="sendDisplayBrightness(255)">☀️ Max</button>
@@ -576,7 +650,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
             <span><span class="radar-legend-dot" style="background:#00e5ff"></span>Robot</span>
           </div>
           <div class="map-actions">
-            <button class="btn btn-primary" onclick="startScan()">▶ Scan 360°</button>
+            <button class="btn btn-primary" id="scan-start-btn" onclick="startScan()">▶ Scan 360°</button>
+            <button class="btn btn-danger" id="scan-stop-btn" onclick="stopScan()" style="display:none">■ Interrompi scan</button>
             <button class="btn" onclick="saveMap()">💾 Salva</button>
             <button class="btn" onclick="exportMapImage()">🖼️ Export</button>
             <button class="btn" onclick="toggleSavedMaps()">📂 Mappe</button>
@@ -597,9 +672,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
           </div>
           <div id="follow-config" style="display:none">
             <div class="sub" style="margin-bottom:6px">Follow-me</div>
-            <div class="slider-row"><label>SPD</label><input type="range" min="60" max="255" value="120" id="sl-follow-speed" oninput="updateFollowConfig()"><span class="slider-val" id="sv-follow-speed">120</span></div>
+            <div class="slider-row"><label>SPD</label><input type="range" min="160" max="255" value="200" id="sl-follow-speed" oninput="updateFollowConfig()"><span class="slider-val" id="sv-follow-speed">200</span></div>
             <button class="btn btn-danger" style="width:100%;margin-top:8px" onclick="stopFollow()">■ Stop follow</button>
           </div>
+          <div class="sub" id="follow-diagnostics" style="margin:8px 0;white-space:pre-line">Diagnostica follow non disponibile</div>
           <div class="sub">Orientamento</div>
           <div class="compass-row">
             <div class="yaw-compass" id="yaw-compass"><div class="yaw-needle" id="yaw-needle"></div></div>
@@ -657,7 +733,7 @@ let heldMotorCommand = false;
 let commandFeedbackTimer = null;
 let pendingCommandName = null;
 let vuAnimId   = null;
-let vuActive   = false;
+let vuResetTimer = null;
 let motorHoldMode = false;  // true quando DUR=0 (muovi finché tieni premuto)
 
 
@@ -667,6 +743,9 @@ let usRawDistance = -1;
 let usObstacle = false;
 let usMode = 'monitor';
 let usScanning = false;
+let scanPending = false;
+let scanStopping = false;
+let scanPendingTimer;
 let usScanProgress = 0;
 let usScanData = [];       // [{a: angolo, d: distanza}, ...]
 let usYaw = 0;
@@ -693,6 +772,7 @@ const SWATCHES = [
 // ─── INIT ─────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   buildSwatches();
+  initLedTwinClick();
   updateRgbPreview(0, 0, 0);
   //updateStateBadge('disconnesso');
   updateState('disconnesso');
@@ -703,13 +783,9 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('blur', stopHeldMotor);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopHeldMotor(); });
 
-  document.getElementById('text-input').addEventListener('keydown', e => {
-    if (e.key === 'Enter') sendTextCmd();
-  });
-
-  document.getElementById('display-text-input').addEventListener('keydown', e => {
-    if (e.key === 'Enter') sendDisplayText();
-  });
+	document.querySelectorAll('.disp-line').forEach(el =>
+	  el.addEventListener('keydown', e => { if (e.key === 'Enter') sendDisplayText(); }));
+	updateDisplayTextControls();
 });
 
 function buildSwatches() {
@@ -749,6 +825,7 @@ function connectWS() {
 
   socket.onclose = () => {
     if (ws !== socket) return;
+    setChatTyping(false);
     setDotState('dot-ws', false);
     document.getElementById('st-ws').textContent = 'DISCONNESSO';
     updateState('disconnesso');
@@ -820,14 +897,17 @@ function handleMessage(data) {
   if (type === 'robot_state') renderRobotState(data, data.ts || data.updated_at);
   if (type === 'led_state') updateLeds(data.leds);
 
-  if (type === 'stt_result') {
-    document.getElementById('last-transcript').textContent = data.text || '—';
+  if (type === 'stt_result' || type === 'text_input') {
+    setChatTyping(false);
+    addChatMessage('user', data.text);
+    if (typeof data.text === 'string' && data.text.trim()) setChatTyping(true);
   }
-  if (type === 'llm_result') {
-    try {
-      document.getElementById('last-llm').textContent = JSON.stringify(data.result, null, 2);
-    } catch(e) {}
+  if (type === 'dialogue_response') {
+    setChatTyping(false);
+    addChatMessage('bot', data.text, data.emotion);
+    if (data.intermediate) setChatTyping(true);
   }
+  if (type === 'state_change' && data.state === 'idle') setChatTyping(false);
   if (type === 'esp32_audio_connected')      { setDotState('dot-audio', true);  document.getElementById('st-esp-audio').textContent = 'OK'; }
   if (type === 'esp32_audio_disconnected')   { setDotState('dot-audio', false); document.getElementById('st-esp-audio').textContent = '—'; }
   if (type === 'esp32_cmd_connected')        { setDotState('dot-cmd',   true);  document.getElementById('st-esp-cmd').textContent   = 'OK'; }
@@ -836,8 +916,7 @@ function handleMessage(data) {
   
   
   if (type === 'audio_chunk') {
-    vuActive = true;
-    animateVU();
+    updateVU(data.rms);
   }
   
   
@@ -900,6 +979,17 @@ function handleMessage(data) {
   if (type === 'scan_complete') {
     handleScanComplete(data);
   }
+  if (type === 'scan_stopped') {
+    usScanning = false;
+    scanPending = false;
+    scanStopping = false;
+    document.getElementById('scan-progress-container').style.display = 'none';
+    document.getElementById('scan-status').textContent = `Interrotta: ${usScanData.length} punti`;
+    document.getElementById('scan-status').style.color = 'var(--text-dim)';
+    updateUsModeBadge(usMode);
+    log('scan_stopped', 'Scansione interrotta.');
+    drawRadarMap();
+  }
   if (type === 'scan_data') {
     // Risposta a richiesta dati scansione
     if (data.data && data.data.length > 0) {
@@ -914,6 +1004,17 @@ function handleMessage(data) {
   // ACK motori
   if (type === 'esp32_ack') {
     const ack = data.ack;
+    if (ack === 'us_scan' && data.status === 'busy') {
+      scanPending = false;
+      usScanning = true;
+      updateUsModeBadge(usMode);
+      log('error', 'Scansione già in corso.');
+    }
+    if (ack === 'us_stop_scan' && data.status === 'idle') {
+      scanStopping = false;
+      usScanning = false;
+      updateUsModeBadge(usMode);
+    }
     if (['move_forward','move_backward','turn_left','turn_right','stop'].includes(ack)) {
       log('motor_ack', ack + (data.speed ? ' spd=' + data.speed : ''));
     }
@@ -1051,6 +1152,7 @@ function renderRobotState(snapshot, receivedAt) {
   if (!snapshot || typeof snapshot !== 'object') return;
   if (snapshot.state) updateState(snapshot.state);
   if (Array.isArray(snapshot.leds)) updateLeds(snapshot.leds, snapshot.led_brightness ?? 255);
+  updateLedOverrideInfo(snapshot);
 
   const motors = snapshot.motors || {};
   const left = Number(motors.left_speed) || 0;
@@ -1306,6 +1408,26 @@ function updateUltrasonicDisplay(data) {
   usObstacle = obstacle;
   usMode = mode;
   usScanning = scanning;
+  if (scanning) scanPending = false;
+
+  const diagnostics = document.getElementById('follow-diagnostics');
+  if (diagnostics) {
+    const labels = {
+      inactive: 'Follow inattivo', target_lost: 'Bersaglio perso',
+      forward_blocked: 'Avanzamento bloccato dall’anticollisione',
+      forward_not_running: 'Avanti richiesto, motori fermi',
+      forward: 'Comando avanti attivo', reverse: 'Comando retromarcia',
+      at_target: 'Distanza nel range'
+    };
+    const watchdog = { none: 'nessuno', timeout: 'timeout', disconnected: 'disconnessione' };
+    diagnostics.textContent = data.follow_status
+      ? `Follow: ${labels[data.follow_status] || data.follow_status}\nMotori: ${data.motors_running ? 'attivi' : 'fermi'} · Ultimo arresto watchdog: ${watchdog[data.last_watchdog_stop] || 'nessuno'}`
+      : 'Diagnostica follow non disponibile';
+    if (Array.isArray(data.pwm_attached) && Array.isArray(data.pwm_duty)) {
+      diagnostics.textContent += `\nLEDC pin 19/20/13/14: ${data.pwm_attached.map(v => v ? 'OK' : 'ERRORE').join(' / ')}`;
+      diagnostics.textContent += `\nDuty PWM: ${data.pwm_duty.join(' / ')} · Comando S/D: ${(data.motor_command || []).join(' / ')}`;
+    }
+  }
 
   // Aggiorna yaw se presente
   if (data.yaw !== undefined) {
@@ -1376,14 +1498,22 @@ function updateUltrasonicDisplay(data) {
 }
 
 function updateUsModeBadge(mode) {
+  const displayMode = usScanning ? 'scan' : mode;
   const badge = document.getElementById('us-mode-badge');
-  badge.textContent = mode.toUpperCase();
-  badge.className = 'us-mode-badge ' + mode;
+  badge.textContent = displayMode.toUpperCase();
+  badge.className = 'us-mode-badge ' + displayMode;
 
   // Aggiorna pulsanti pannello destro
-  document.getElementById('us-btn-monitor').className = 'btn' + (mode === 'monitor' ? ' btn-primary' : '');
-  document.getElementById('us-btn-follow').className = 'btn' + (mode === 'follow' ? ' btn-primary' : '');
-  document.getElementById('us-btn-scan').className = 'btn' + (mode === 'scan' ? ' btn-primary' : '');
+  document.getElementById('us-btn-monitor').className = 'btn' + (displayMode === 'monitor' ? ' btn-primary' : '');
+  document.getElementById('us-btn-follow').className = 'btn' + (displayMode === 'follow' ? ' btn-primary' : '');
+  document.getElementById('us-btn-scan').className = 'btn' + (displayMode === 'scan' ? ' btn-primary' : '');
+  document.getElementById('us-btn-scan').disabled = usScanning || scanPending;
+  document.getElementById('scan-start-btn').disabled = usScanning || scanPending;
+  document.getElementById('us-btn-scan').setAttribute('aria-pressed', String(usScanning));
+  document.getElementById('scan-start-btn').setAttribute('aria-pressed', String(usScanning));
+  const stop = document.getElementById('scan-stop-btn');
+  stop.style.display = usScanning ? '' : 'none';
+  stop.disabled = scanStopping;
 
   // Mostra/nascondi config follow
   document.getElementById('follow-config').style.display = mode === 'follow' ? 'block' : 'none';
@@ -1417,6 +1547,8 @@ function handleAnticollision(data) {
 // ─── SCANSIONE 360° ───────────────────────────────────
 function handleScanStarted() {
   usScanning = true;
+  scanPending = false;
+  updateUsModeBadge(usMode);
   usScanData = [];
   usScanProgress = 0;
   log('scan_started', 'Scansione 360° avviata...');
@@ -1432,6 +1564,7 @@ function handleScanStarted() {
 }
 
 function handleScanPoint(data) {
+  if (!usScanning) return;
   const point = { a: data.angle, d: data.distance };
   usScanData.push(point);
   usScanProgress = data.progress || 0;
@@ -1446,6 +1579,9 @@ function handleScanPoint(data) {
 
 function handleScanComplete(data) {
   usScanning = false;
+  scanPending = false;
+  scanStopping = false;
+  updateUsModeBadge(usMode);
   usScanData = data.data || usScanData;
   usScanProgress = 100;
 
@@ -1637,22 +1773,41 @@ function setUsMode(mode) {
     params: params
   }));
 
-  updateUsModeBadge(mode);
-  log('us_command', `Modalità: ${mode}`);
+  // La modalità visualizzata viene aggiornata dalla telemetria dell’ESP32.
+  log('us_command', `Richiesta modalità: ${mode}`);
 }
 
 function startScan() {
+  if (usScanning || scanPending) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     log('error', 'Non connesso!');
     return;
   }
 
+  scanPending = true;
+  updateUsModeBadge(usMode);
+  clearTimeout(scanPendingTimer);
+  scanPendingTimer = setTimeout(() => {
+    if (scanPending) {
+      scanPending = false;
+      updateUsModeBadge(usMode);
+      log('error', 'Avvio scansione non confermato.');
+    }
+  }, 8000);
   ws.send(JSON.stringify({
     type: 'us_command',
     command: 'scan'
   }));
 
   log('us_command', 'Avvio scansione 360°');
+}
+
+function stopScan() {
+  if (!usScanning || scanStopping || !ws || ws.readyState !== WebSocket.OPEN) return;
+  scanStopping = true;
+  updateUsModeBadge(usMode);
+  ws.send(JSON.stringify({ type: 'us_command', command: 'stop_scan' }));
+  log('us_command', 'Interruzione scansione richiesta');
 }
 
 function requestDistance() {
@@ -1857,22 +2012,17 @@ function deleteMap(mapId) {
 
 
 // ─── VU METER ─────────────────────────────────────────
-function animateVU() {
-  const bars = document.querySelectorAll('.vu-bar');
-  if (!vuActive) {
-    bars.forEach(b => b.style.height = '4px');
-    return;
-  }
-  bars.forEach(b => {
-    const h = 4 + Math.random() * 34;
-    b.style.height = h + 'px';
-    const pct = h / 38;
-    b.style.background = pct > .7 ? '#ff3d71' : pct > .4 ? '#ffcc00' : '#00e5ff';
+function updateVU(rms) {
+  const bars = document.querySelectorAll('#vu-meter .vu-bar');
+  const level = Number.isFinite(rms) ? Math.min(1, Math.log1p(Math.max(0, rms)) / Math.log1p(12000)) : 0;
+  bars.forEach((bar, index) => {
+    const fill = Math.max(0, Math.min(1, level * bars.length - index));
+    bar.style.height = (4 + 30 * fill) + 'px';
+    bar.style.background = index >= 6 ? '#ff3d71' : index >= 4 ? '#ffcc00' : '#00e5ff';
+    bar.style.opacity = fill > 0 ? '1' : '.35';
   });
-  setTimeout(() => {
-    vuActive = false;
-    requestAnimationFrame(animateVU);
-  }, 150);
+  clearTimeout(vuResetTimer);
+  vuResetTimer = level > 0 ? setTimeout(() => updateVU(0), 350) : null;
 }
 
 // ─── COMANDI MOTORE ───────────────────────────────────
@@ -1966,65 +2116,22 @@ async function motorPreset(name) {
   else if (name === 'dance') {
     // Danza: avanti-indietro + gira + LED
 	
-	const cycles = 4;           // cicli di movimento
-	const hueSpeed = 10;        // gradi di shift hue per frame
-	const frameDelay = 10;      // ms tra i frame dell'animazione LED
-	
-	sendManualCmd({ cmd: 'display_expression', params: { expression: "excited" }, });
-	sendManualCmd({ speech: "Guarda come ballo bene!"});
-	
-	
+  sendManualCmd({ cmd: 'display_expression', params: { expression: 'excited' } });
+  sendManualCmd({ speech: 'Guarda come ballo bene!' });
+  sendManualCmd({ cmd: 'set_led_effect', params: { effect: 'rainbow', speed: 9, duration_ms: 15000 } });
 
-	
-	for (let cycle = 0; cycle < cycles; cycle++) {
-    
-		// 🌈 Anima arcobaleno: 4 frame per ciclo per fluidità
-		for (let f = 0; f < 4; f++) {
-		  const baseHue = (cycle * 60 + f * hueSpeed) % 360;
-		  const colors = [];
-		  
-      // Arcobaleno continuo lungo tutti i LED della catena.
-      for (let led = 0; led < 20; led++) {
-        const hue = (baseHue + led * 18) % 360;
-			colors.push(hsvToRgb(hue, 100, 100)); // saturazione/valore al 100%
-		  }
-		  
-		  await setLedStripColors(colors);
-		  await sleep(frameDelay);
-		}
-		
-		// 🤖 Sequenza movimento sincronizzata
-		
-		sendManualCmd({ cmd: 'move_forward', params: { speed: 180, duration_ms: 500 } });
-		await sleep(600);
-		
-		sendManualCmd({ cmd: 'move_backward', params: { speed: 180, duration_ms: 500 } });
-		await sleep(600);
-		
-		sendManualCmd({ cmd: 'turn_left', params: { speed: 200, duration_ms: 500 } });
-		await sleep(600);
+  for (let cycle = 0; cycle < 4; cycle++) {
+    sendManualCmd({ cmd: 'move_forward', params: { speed: 180, duration_ms: 500 } });
+    await sleep(600);
+    sendManualCmd({ cmd: 'move_backward', params: { speed: 180, duration_ms: 500 } });
+    await sleep(600);
+    sendManualCmd({ cmd: 'turn_left', params: { speed: 200, duration_ms: 500 } });
+    await sleep(600);
   }
-	
-	
-    <!-- const colors = [ -->
-      <!-- { r: 255, g: 0, b: 0 }, -->
-      <!-- { r: 0, g: 255, b: 0 }, -->
-      <!-- { r: 0, g: 0, b: 255 }, -->
-      <!-- { r: 255, g: 255, b: 0 }, -->
-    <!-- ]; -->
-    <!-- for (let i = 0; i < 4; i++) { -->
-      <!-- sendManualCmd({ cmd: 'set_led', params: colors[i] }); -->
-      <!-- sendManualCmd({ cmd: 'move_forward', params: { speed: 180, duration_ms: 500 } }); -->
-      <!-- await sleep(600); -->
-      <!-- sendManualCmd({ cmd: 'set_led', params: colors[(i + 1) % 4] }); -->
-      <!-- sendManualCmd({ cmd: 'move_backward', params: { speed: 180, duration_ms: 500 } }); -->
-      <!-- await sleep(600); -->
-      <!-- sendManualCmd({ cmd: 'turn_left', params: { speed: 200, duration_ms: 400 } }); -->
-      <!-- await sleep(500); -->
-    <!-- } -->
-    sendManualCmd({ cmd: 'stop', params: {} });
-    sendManualCmd({ cmd: 'set_led_off', params: {} });
-	sendManualCmd({ cmd: 'display_expression', params: { expression: "neutral" }});
+
+  sendManualCmd({ cmd: 'stop', params: {} });
+  sendManualCmd({ cmd: 'set_led_auto', params: {} });
+  sendManualCmd({ cmd: 'display_expression', params: { expression: 'neutral' } });
   }
 }
 
@@ -2036,6 +2143,56 @@ function sleep(ms) {
 
 
 // ─── COMANDI ──────────────────────────────────────────
+const chatEmotions = {
+  neutral:'😐', happy:'😊', sad:'😢', angry:'😠', surprised:'😮',
+  sleepy:'😴', thinking:'🤔', love:'😍', wink:'😉', skeptical:'🤨',
+  excited:'🤩', confused:'😕'
+};
+
+function setChatTyping(visible) {
+  const existing = document.getElementById('chat-typing');
+  if (!visible) { existing?.remove(); return; }
+  if (existing) return;
+  const history = document.getElementById('chat-history');
+  document.getElementById('chat-empty')?.remove();
+  const message = document.createElement('div');
+  message.id = 'chat-typing';
+  message.className = 'chat-message bot chat-typing';
+  message.setAttribute('aria-label', 'Monty sta scrivendo');
+  const meta = document.createElement('div');
+  meta.className = 'chat-meta';
+  meta.textContent = 'Monty · sta scrivendo';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble bot';
+  bubble.setAttribute('aria-hidden', 'true');
+  for (let i = 0; i < 3; i++) {
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    bubble.appendChild(dot);
+  }
+  message.append(meta, bubble);
+  history.appendChild(message);
+  history.scrollTop = history.scrollHeight;
+}
+
+function addChatMessage(role, text, emotion) {
+  if (typeof text !== 'string' || !text.trim()) return;
+  const history = document.getElementById('chat-history');
+  document.getElementById('chat-empty')?.remove();
+  const message = document.createElement('div');
+  message.className = 'chat-message ' + role;
+  const meta = document.createElement('div');
+  meta.className = 'chat-meta';
+  meta.textContent = role === 'bot' ? 'Monty' : 'Tu';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble ' + role;
+  bubble.textContent = (role === 'bot' && chatEmotions[emotion] ? chatEmotions[emotion] + ' ' : '') + text;
+  message.append(meta, bubble);
+  history.appendChild(message);
+  while (history.children.length > 200) history.firstElementChild.remove();
+  history.scrollTop = history.scrollHeight;
+}
+
 function sendTextCmd() {
   const text = document.getElementById('text-input').value.trim();
   if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
@@ -2058,20 +2215,102 @@ function updateRgbPreview(r, g, b) {
   document.getElementById('rgb-preview').style.background = `rgb(${r},${g},${b})`;
 }
 
-function sendLed() {
-  const r = +document.getElementById('sl-r').value;
-  const g = +document.getElementById('sl-g').value;
-  const b = +document.getElementById('sl-b').value;
-  sendManualCmd({ cmd: 'set_led', params: { r, g, b } });
+
+// ─── LED: helper ───────────────────────────────────────
+function ledRgb() {
+  return {
+    r: +document.getElementById('sl-r').value,
+    g: +document.getElementById('sl-g').value,
+    b: +document.getElementById('sl-b').value,
+  };
+}
+function ledDuration() { return +document.getElementById('led-duration').value; }
+function rgbToHex({ r, g, b }) {
+  return [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
+function hexToRgb(h) {
+  const n = parseInt(h.slice(1), 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
 }
 
-function sendLedOff() {
-  sendManualCmd({ cmd: 'set_led_off', params: {} });
+// ─── LED: comandi ──────────────────────────────────────
+function sendLed()        { sendManualCmd({ cmd: 'set_led', params: { ...ledRgb(), duration_ms: ledDuration() } }); }
+function sendLedOff()     { sendManualCmd({ cmd: 'set_led_off', params: { duration_ms: ledDuration() } }); }
+function sendLedAuto()    { sendManualCmd({ cmd: 'set_led_auto', params: {} }); }
+function sendLedRainbow() { sendLedEffect('rainbow'); }
+
+function sendLedZone(zone) {
+  sendManualCmd({ cmd: 'set_led_zone', params: { zone, ...ledRgb(), duration_ms: ledDuration() } });
 }
 
-function sendLedRainbow() {
-  sendManualCmd({ cmd: 'set_led_rainbow', params: {} });
+function sendLedEffect(effect) {
+  sendManualCmd({ cmd: 'set_led_effect', params: {
+    effect, ...ledRgb(),
+    speed: +document.getElementById('sl-led-speed').value,
+    duration_ms: ledDuration()
+  }});
 }
+
+// Debounce: lo slider non deve inondare la coda comandi del firmware
+let ledBrTimer = null, ledBrDragging = false;
+function onLedBrightnessInput() {
+  const v = +document.getElementById('sl-led-br').value;
+  document.getElementById('sv-led-br').textContent = v;
+  ledBrDragging = true;
+  clearTimeout(ledBrTimer);
+  ledBrTimer = setTimeout(() => {
+    sendManualCmd({ cmd: 'set_led_brightness', params: { brightness: v } });
+    ledBrDragging = false;
+  }, 150);
+}
+
+function sendLedGradient() {
+  const a = hexToRgb(document.getElementById('led-grad-a').value);
+  const b = hexToRgb(document.getElementById('led-grad-b').value);
+  const colors = Array.from({ length: 20 }, (_, i) => {
+    const t = i / 19;
+    return { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t };
+  });
+  setLedStripColors(colors, false);
+}
+
+// ─── LED: clic sul digital twin ────────────────────────
+function initLedTwinClick() {
+  document.querySelectorAll('.led-dot').forEach((dot, i) => {
+    dot.style.cursor = 'pointer';
+    dot.title = 'LED ' + i;
+    dot.addEventListener('click', () =>
+      sendManualCmd({ cmd: 'set_led', params: { ...ledRgb(), led: i, duration_ms: ledDuration() } }));
+  });
+}
+
+// ─── LED: stato override / countdown ───────────────────
+let ledOvActive = false, ledOvPermanent = false, ledOvEndsAt = 0, ledOvEffect = 'none';
+function updateLedOverrideInfo(state) {
+  if (!state || state.led_override === undefined) return;
+  ledOvActive = !!state.led_override;
+  ledOvPermanent = !!state.led_permanent;
+  ledOvEffect = state.led_effect || 'none';
+  ledOvEndsAt = ledOvActive && !ledOvPermanent ? Date.now() + (state.led_override_ms || 0) : 0;
+  if (!ledBrDragging && state.led_brightness !== undefined) {
+    document.getElementById('sl-led-br').value = state.led_brightness;
+    document.getElementById('sv-led-br').textContent = state.led_brightness;
+  }
+  renderLedOverrideInfo();
+}
+function renderLedOverrideInfo() {
+  const el = document.getElementById('led-override-info');
+  if (!el) return;
+  const fx = ledOvEffect !== 'none' ? ` · effetto ${ledOvEffect}` : '';
+  if (!ledOvActive)        el.textContent = 'Stato automatico';
+  else if (ledOvPermanent) el.textContent = 'Colore utente · permanente' + fx;
+  else {
+    const s = Math.max(0, Math.ceil((ledOvEndsAt - Date.now()) / 1000));
+    el.textContent = `Colore utente · torna automatico tra ${s}s` + fx;
+  }
+}
+setInterval(renderLedOverrideInfo, 500);
+
 
 // ─── COMANDI DISPLAY OLED ─────────────────────────────
 function sendDisplayCmd(expression) {
@@ -2079,12 +2318,51 @@ function sendDisplayCmd(expression) {
   log('display_cmd', `Expression: ${expression}`);
 }
 
+
+// Limiti indicativi per OLED 128x64 con font di default (6x8 px × size)
+const DISPLAY_TEXT_LIMITS = {
+  1: { chars: 21, lines: 4 },
+  2: { chars: 10, lines: 4 },
+  3: { chars: 7,  lines: 2 },
+};
+
+function updateDisplayTextControls() {
+  const size = +document.getElementById('sl-disp-size').value;
+  const dur  = +document.getElementById('sl-disp-dur').value;
+  const lim  = DISPLAY_TEXT_LIMITS[size];
+
+  document.getElementById('sv-disp-size').textContent = size;
+  document.getElementById('sv-disp-dur').textContent = (dur / 1000).toFixed(1) + 's';
+  document.getElementById('disp-text-hint').textContent =
+    `Size ${size}: ${lim.lines} righe × ${lim.chars} caratteri`;
+
+  for (let i = 1; i <= 4; i++) {
+    const input = document.getElementById('disp-line' + i);
+    input.maxLength = lim.chars;
+    if (input.value.length > lim.chars) input.value = input.value.slice(0, lim.chars);
+    input.disabled = i > lim.lines;               // con size 3 restano solo 2 righe
+    if (input.disabled) input.value = '';
+  }
+}
+
+
+
 function sendDisplayText() {
-  const text = document.getElementById('display-text-input').value.trim();
-  if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
-  sendManualCmd({ cmd: 'display_text', params: { text } });
-  document.getElementById('display-text-input').value = '';
-  log('display_text', text);
+  if (!ws || ws.readyState !== WebSocket.OPEN) { log('error', 'Non connesso al server!'); return; }
+
+  const size = Math.min(3, Math.max(1, +document.getElementById('sl-disp-size').value || 1));
+  const duration_ms = +document.getElementById('sl-disp-dur').value || 5000;
+  const lines = [1, 2, 3, 4].map(i => document.getElementById('disp-line' + i).value.trim());
+
+  if (!lines.some(Boolean)) { log('error', 'Inserisci almeno una riga di testo.'); return; }
+
+  sendManualCmd({
+    cmd: 'display_text',
+    params: { line1: lines[0], line2: lines[1], line3: lines[2], line4: lines[3], size, duration_ms }
+  });
+
+  document.querySelectorAll('.disp-line').forEach(el => el.value = '');
+  log('display_text', lines.filter(Boolean).join(' | '));
 }
 
 function sendDisplayClear() {
@@ -2097,13 +2375,10 @@ function sendDisplayBrightness(brightness) {
   log('display_cmd', `Brightness: ${brightness}`);
 }
 
-function sendManualCmd(cmd_obj) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    log('error', 'Non connesso al server!');
-    return;
-  }
+function sendManualCmd(cmd_obj, silent = false) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) { log('error', 'Non connesso al server!'); return; }
   ws.send(JSON.stringify({ type: 'manual_command', cmd_obj }));
-  log('manual_cmd', `${cmd_obj.cmd} ${JSON.stringify(cmd_obj.params)}`);
+  if (!silent) log('manual_cmd', `${cmd_obj.cmd} ${JSON.stringify(cmd_obj.params)}`);
 }
 
 function requestDiagnostics() {
@@ -2175,13 +2450,10 @@ function hsvToRgb(h, s = 100, v = 100) {
   };
 }
 
-// ─── Invia colori ai 20 LED (con indice) ───────────────────────────
-async function setLedStripColors(colors) {
-  // colors = array di 20 oggetti {r, g, b}
-  const promises = colors.map((c, i) => 
-    sendManualCmd({ cmd: 'set_led', params: { ...c, led: i } })
-  );
-  await Promise.all(promises);
+// Un solo comando per tutti i 20 LED
+async function setLedStripColors(colors, quiet = true) {
+  const hex = colors.slice(0, 20).map(rgbToHex).join('');
+  sendManualCmd({ cmd: 'set_led_frame', params: { hex, quiet, duration_ms: ledDuration() } }, quiet);
 }
 
 

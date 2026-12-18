@@ -59,6 +59,10 @@ const char* WS_CMD_PATH    = "/cmd";
 #define NEOPIXEL_FRONT_COUNT 8
 #define NEOPIXEL_FRONT_RIGHT_START (NEOPIXEL_FRONT_LEFT_START + NEOPIXEL_FRONT_COUNT)
 
+// Tipo degli effetti LED: deve stare PRIMA di qualsiasi funzione,
+// perché l'IDE Arduino genera i prototipi automaticamente in cima al file.
+enum LedEffect : uint8_t { LED_FX_NONE, LED_FX_RAINBOW, LED_FX_BREATHE, LED_FX_SCANNER, LED_FX_BLINK, LED_FX_PATTERN };
+
 // Motore sinistro
 #define MOT_L_IN1  GPIO_NUM_19
 #define MOT_L_IN2  GPIO_NUM_20
@@ -97,6 +101,8 @@ const char* WS_CMD_PATH    = "/cmd";
 #define US_FOLLOW_TOLERANCE   15    // ±15cm dal target = fermo
 #define US_FOLLOW_MAX_CM      200   // oltre questo, perso il target
 #define US_FOLLOW_MIN_CM      30    // troppo vicino, indietreggia
+#define US_FOLLOW_PWM_MIN    160    // PWM minimo di avviamento da calibrare sul robot
+#define US_FOLLOW_PWM_DEFAULT 200  // limite superiore configurabile
 #define US_SCAN_STEP_DEG      10    // gradi per step nella scansione 360
 #define US_SCAN_SETTLE_MS     150   // ms di attesa dopo rotazione per stabilizzare lettura
 #define US_MEDIAN_SAMPLES     3     // letture per mediana (più robusto)
@@ -186,7 +192,21 @@ bool robotStartupEventSent = false;
 // Flag per LED override da comandi utente
 volatile bool userLedOverride = false;
 volatile uint32_t userLedOverrideUntil = 0;
-volatile bool rainbowLedEffect = false;
+volatile LedEffect ledEffect = LED_FX_NONE;
+volatile uint8_t ledFxR = 0, ledFxG = 120, ledFxB = 255;   // colore base degli effetti
+volatile uint8_t ledFxSpeed = 5;                            // 1 (lento) – 10 (veloce)
+volatile bool userLedPermanent = false;                     // override senza scadenza
+
+// Pattern liberi creati dall'LLM
+#define LED_PATTERN_MAX_FRAMES 16
+#define LED_PALETTE_MAX 10
+uint8_t  ledPatternFrames[LED_PATTERN_MAX_FRAMES][NEOPIXEL_COUNT];
+uint32_t ledPalette[LED_PALETTE_MAX];
+volatile uint8_t  ledPaletteCount = 0;
+volatile uint8_t  ledPatternCount = 0;
+volatile uint16_t ledPatternFrameMs = 150;
+volatile bool     ledPatternLoop = true;
+volatile uint32_t ledPatternStartMs = 0;
 #define LED_OVERRIDE_DURATION_MS 60000  // mantieni colore utente per 60s
 
 
@@ -248,6 +268,7 @@ struct UltrasonicState {
   // Scansione 360°
   bool scanRequested;         // Flag: avvia scansione
   bool scanInProgress;        // Scansione in corso
+  bool scanCancelRequested;    // Arresto richiesto
   float scanData[36];         // Distanze ogni 10° (36 punti)
   float scanAngles[36];       // Angoli reali (da IMU)
   uint8_t scanPoints;         // Punti raccolti
@@ -447,8 +468,10 @@ static void drainCmdOutQueues() {
 // ─── STATO MOTORI ────────────────────────────────────────────────────────────
 volatile bool motorsRunning = false;
 volatile uint32_t motorStopTime = 0;  // millis() a cui fermare (0 = no timeout)
+const char* volatile lastWatchdogStop = "none";
 volatile int16_t motorSpeedLeft = 0;
 volatile int16_t motorSpeedRight = 0;
+bool motorPwmAttached[4] = {false, false, false, false};
 
 // Direzione corrente motori (per anticollisione intelligente)
 enum MotorDirection { MOT_DIR_STOP, MOT_DIR_FORWARD, MOT_DIR_BACKWARD, MOT_DIR_TURN };
@@ -780,6 +803,104 @@ void setLedZoneColor(uint8_t start, uint8_t count, uint8_t r, uint8_t g, uint8_t
   strip.show();
 }
 
+
+// duration_ms: 0 = permanente, assente = 60 s
+uint32_t ledDurationParam(JsonVariantConst params) {
+  return params["duration_ms"] | (uint32_t)LED_OVERRIDE_DURATION_MS;
+}
+
+void armLedOverride(uint32_t durationMs) {
+  userLedPermanent = (durationMs == 0);
+  userLedOverrideUntil = millis() + (durationMs ? durationMs : LED_OVERRIDE_DURATION_MS);
+  userLedOverride = true;
+}
+
+// Flash di sicurezza: sempre temporaneo, interrompe qualsiasi effetto
+void ledFlash(uint8_t r, uint8_t g, uint8_t b, uint32_t ms) {
+  ledEffect = LED_FX_NONE;
+  userLedPermanent = false;
+  userLedOverrideUntil = millis() + ms;
+  userLedOverride = true;
+  setLedColor(r, g, b);
+}
+
+LedEffect parseLedEffect(const char* s) {
+  if (!s) return LED_FX_NONE;
+  if (strcmp(s, "rainbow") == 0) return LED_FX_RAINBOW;
+  if (strcmp(s, "breathe") == 0) return LED_FX_BREATHE;
+  if (strcmp(s, "scanner") == 0) return LED_FX_SCANNER;
+  if (strcmp(s, "blink")   == 0) return LED_FX_BLINK;
+  return LED_FX_NONE;
+}
+
+const char* ledEffectName(LedEffect e) {
+  switch (e) {
+    case LED_FX_RAINBOW: return "rainbow";
+    case LED_FX_BREATHE: return "breathe";
+    case LED_FX_SCANNER: return "scanner";
+    case LED_FX_BLINK:   return "blink";
+    case LED_FX_PATTERN: return "pattern";
+    default:             return "none";
+  }
+}
+
+// Disegna un frame dell'effetto attivo
+void renderLedEffect() {
+  const uint32_t now = millis();
+  const uint8_t spd = ledFxSpeed;
+  const uint8_t r = ledFxR, g = ledFxG, b = ledFxB;
+
+  switch (ledEffect) {
+    case LED_FX_RAINBOW: {
+      const uint16_t offset = (uint16_t)(now * spd * 2);
+      for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++) {
+        const uint16_t hue = offset + (uint32_t)i * 65535UL / NEOPIXEL_COUNT;
+        strip.setPixelColor(i, strip.ColorHSV(hue, 255, 255));
+      }
+      break;
+    }
+    case LED_FX_BREATHE: {
+      const float k = 0.5f - 0.5f * cosf(now * 0.0006f * spd);
+      for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++)
+        strip.setPixelColor(i, strip.Color(r * k, g * k, b * k));
+      break;
+    }
+    case LED_FX_SCANNER: {
+      const uint32_t span = (NEOPIXEL_COUNT - 1) * 2;
+      int pos = (int)((now * spd / 250) % span);
+      if (pos >= NEOPIXEL_COUNT) pos = span - pos;
+      for (int i = 0; i < NEOPIXEL_COUNT; i++) {
+        const int d = abs(i - pos);
+        const float k = d == 0 ? 1.0f : d == 1 ? 0.3f : d == 2 ? 0.08f : 0.0f;
+        strip.setPixelColor(i, strip.Color(r * k, g * k, b * k));
+      }
+      break;
+    }
+    case LED_FX_BLINK: {
+      const bool on = ((now * spd / 2500) % 2) == 0;
+      for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++)
+        strip.setPixelColor(i, on ? strip.Color(r, g, b) : 0);
+      break;
+    }
+    case LED_FX_PATTERN: {
+      const uint8_t n = ledPatternCount;
+      if (n == 0) return;
+      const uint32_t step = (now - ledPatternStartMs) / ledPatternFrameMs;
+      const uint8_t f = ledPatternLoop ? (step % n) : (uint8_t)min(step, (uint32_t)(n - 1));
+      for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++) {
+        const uint8_t p = ledPatternFrames[f][i];
+        strip.setPixelColor(i, p < ledPaletteCount ? ledPalette[p] : 0);
+      }
+      break;
+    }
+    default:
+      return;   // colore statico: non toccare la catena
+  }
+  strip.show();
+}
+
+
+
 const char* robotStateName(RobotState state) {
   switch (state) {
     case IDLE: return "idle";
@@ -887,6 +1008,12 @@ void sendRobotTwinState() {
   doc["free_heap"] = ESP.getFreeHeap();
   doc["wifi_rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   doc["led_brightness"] = strip.getBrightness();
+  doc["led_effect"] = ledEffectName(ledEffect);
+  doc["led_override"] = (bool)userLedOverride;
+  doc["led_permanent"] = (bool)userLedPermanent;
+  const int32_t ledRem = (userLedOverride && !userLedPermanent)
+      ? (int32_t)(userLedOverrideUntil - millis()) : 0;
+  doc["led_override_ms"] = ledRem > 0 ? ledRem : 0;
   doc["state"] = robotStateName(getState());
 
   sampleCpuLoad();
@@ -953,10 +1080,10 @@ void sendRobotTwinState() {
 // ─── SETUP MOTORI ────────────────────────────────────────────────────────────
 void setupMotors() {
   // Configura i 4 canali PWM con LEDC
-  ledcAttach(MOT_L_IN1, PWM_FREQ, PWM_RESOLUTION);
-  ledcAttach(MOT_L_IN2, PWM_FREQ, PWM_RESOLUTION);
-  ledcAttach(MOT_R_IN1, PWM_FREQ, PWM_RESOLUTION);
-  ledcAttach(MOT_R_IN2, PWM_FREQ, PWM_RESOLUTION);
+  motorPwmAttached[0] = ledcAttach(MOT_L_IN1, PWM_FREQ, PWM_RESOLUTION);
+  motorPwmAttached[1] = ledcAttach(MOT_L_IN2, PWM_FREQ, PWM_RESOLUTION);
+  motorPwmAttached[2] = ledcAttach(MOT_R_IN1, PWM_FREQ, PWM_RESOLUTION);
+  motorPwmAttached[3] = ledcAttach(MOT_R_IN2, PWM_FREQ, PWM_RESOLUTION);
 
   // Tutto fermo
   motorStop();
@@ -1084,9 +1211,7 @@ void usAnticollisionCheck(float distCm) {
     motorStop();
     
     // Feedback visivo
-    userLedOverride = true;
-    userLedOverrideUntil = millis() + 2000;
-    setLedColor(255, 50, 0);  // arancione
+    ledFlash(255, 50, 0, 2000);  // arancione
     
     // Notifica server
     if (wsCmdConnected) {
@@ -1136,20 +1261,25 @@ void usFollowMeLogic(float distCm) {
     return;
   }
   
-  uint8_t speed = usState.followSpeed > 0 ? usState.followSpeed : 120;
+  int speed = usState.followSpeed > 0 ? usState.followSpeed : US_FOLLOW_PWM_DEFAULT;
+  speed = constrain(speed, US_FOLLOW_PWM_MIN, 255);
   
   if (distCm < US_FOLLOW_MIN_CM) {
     // Troppo vicino — indietreggia
-    motorBackward(speed / 2);
+    motorBackward(speed);
   } else if (distCm < (US_FOLLOW_TARGET_CM - US_FOLLOW_TOLERANCE)) {
-    // Sotto il target — indietreggia piano
-    motorBackward(speed / 3);
+    // Sotto il target — aumenta il PWM avvicinandosi al minimo
+    int reversePwm = map(constrain((int)distCm, US_FOLLOW_MIN_CM,
+                                  US_FOLLOW_TARGET_CM - US_FOLLOW_TOLERANCE),
+                         US_FOLLOW_MIN_CM, US_FOLLOW_TARGET_CM - US_FOLLOW_TOLERANCE,
+                         speed, US_FOLLOW_PWM_MIN);
+    motorBackward(reversePwm);
   } else if (distCm > (US_FOLLOW_TARGET_CM + US_FOLLOW_TOLERANCE)) {
     // Oltre il target — avvicinati
     // Velocità proporzionale alla distanza
-    uint8_t dynSpeed = map(constrain((int)distCm, US_FOLLOW_TARGET_CM, US_FOLLOW_MAX_CM),
-                           US_FOLLOW_TARGET_CM, US_FOLLOW_MAX_CM,
-                           speed / 2, speed);
+    uint8_t dynSpeed = map(constrain((int)distCm, US_FOLLOW_TARGET_CM + US_FOLLOW_TOLERANCE, US_FOLLOW_MAX_CM),
+                           US_FOLLOW_TARGET_CM + US_FOLLOW_TOLERANCE, US_FOLLOW_MAX_CM,
+                           US_FOLLOW_PWM_MIN, speed);
     motorForward(dynSpeed);
   } else {
     // Nel range — fermo
@@ -1168,6 +1298,26 @@ void usFollowMeLogic(float distCm) {
  * NOTA: Questa funzione è BLOCCANTE per il task ultrasuoni.
  * Durante la scansione, l'anticollisione è sospesa.
  */
+bool requestUsScan() {
+  xSemaphoreTake(usMutex, portMAX_DELAY);
+  bool accepted = !usState.scanRequested && !usState.scanInProgress;
+  if (accepted) {
+    usState.mode = US_MODE_MONITOR;
+    usState.scanCancelRequested = false;
+    usState.scanRequested = true;
+  }
+  xSemaphoreGive(usMutex);
+  return accepted;
+}
+
+bool cancelUsScan() {
+  xSemaphoreTake(usMutex, portMAX_DELAY);
+  bool active = usState.scanRequested || usState.scanInProgress;
+  if (active) usState.scanCancelRequested = true;
+  xSemaphoreGive(usMutex);
+  return active;
+}
+
 void usScan360() {
 
   // Ferma qualsiasi movimento in corso e notifica
@@ -1212,7 +1362,12 @@ void usScan360() {
   int totalSteps = 360 / US_SCAN_STEP_DEG;  // 36 step
   float startYaw = imuYawDeg;
   
+  bool cancelled = false;
   for (int step = 0; step < totalSteps; step++) {
+    xSemaphoreTake(usMutex, portMAX_DELAY);
+    cancelled = usState.scanCancelRequested;
+    xSemaphoreGive(usMutex);
+    if (cancelled) break;
     // Angolo target per questo step
     float targetAngle = startYaw + (step * US_SCAN_STEP_DEG);
     // Normalizza a 0-360
@@ -1236,6 +1391,10 @@ void usScan360() {
       // Attendi di aver percorso US_SCAN_STEP_DEG gradi (con timeout)
       uint32_t rotStart = millis();
       while (millis() - rotStart < 2000) {   // max 2s per step
+          xSemaphoreTake(usMutex, portMAX_DELAY);
+          cancelled = usState.scanCancelRequested;
+          xSemaphoreGive(usMutex);
+          if (cancelled) break;
           // Quanto abbiamo ruotato dall'inizio dello step (sempre verso destra)
           float travelled = imuYawDeg - yawAtStepStart;
           // Gestione del wrap: girando a destra lo yaw cresce; se "scende"
@@ -1250,11 +1409,16 @@ void usScan360() {
           vTaskDelay(pdMS_TO_TICKS(10));
       }
       motorStop();
+      if (cancelled) break;
       vTaskDelay(pdMS_TO_TICKS(US_SCAN_SETTLE_MS));
     }
     
     // Leggi distanza (mediana per robustezza)
     float dist = usReadMedianCm(US_MEDIAN_SAMPLES);
+    xSemaphoreTake(usMutex, portMAX_DELAY);
+    cancelled = usState.scanCancelRequested;
+    xSemaphoreGive(usMutex);
+    if (cancelled) break;
     float actualAngle = imuYawDeg;
     
     // Salva nel buffer
@@ -1305,9 +1469,19 @@ void usScan360() {
   
   // Marca come completata
   xSemaphoreTake(usMutex, portMAX_DELAY);
+  cancelled = cancelled || usState.scanCancelRequested;
   usState.scanInProgress = false;
-  usState.scanComplete = true;
+  usState.scanCancelRequested = false;
+  usState.scanComplete = !cancelled;
   xSemaphoreGive(usMutex);
+
+  if (cancelled) {
+    motorStop();
+    if (wsCmdConnected) enqueueCmdMessage("{\"event\":\"scan_stopped\"}");
+    display.showEyes();
+    Serial.println("[US-SCAN] Scansione interrotta.");
+    return;
+  }
 
 
  // Ripristina follow-me se era attivo
@@ -1390,6 +1564,7 @@ void taskUltrasonic(void* param) {
     xSemaphoreTake(usMutex, portMAX_DELAY);
     if (usState.scanRequested) {
       usState.scanRequested = false;
+      usState.scanInProgress = true;
       doScan = true;
     }
     xSemaphoreGive(usMutex);
@@ -1463,16 +1638,38 @@ void taskUltrasonic(void* param) {
         bool scanning = usState.scanInProgress;
         xSemaphoreGive(usMutex);
         
-        char payload[200];
+        const char* followStatus = "inactive";
+        if (mode == US_MODE_FOLLOW) {
+          if (dist < 0 || dist > US_FOLLOW_MAX_CM) followStatus = "target_lost";
+          else if (dist > US_FOLLOW_TARGET_CM + US_FOLLOW_TOLERANCE) {
+            if (obstacle || dist <= US_ANTICOLLISION_CM) followStatus = "forward_blocked";
+            else followStatus = motorsRunning && motorDirection == MOT_DIR_FORWARD ? "forward" : "forward_not_running";
+          } else if (dist < US_FOLLOW_TARGET_CM - US_FOLLOW_TOLERANCE) followStatus = "reverse";
+          else followStatus = "at_target";
+        }
+        uint32_t pwm[4] = {
+          motorPwmAttached[0] ? ledcRead(MOT_L_IN1) : 0,
+          motorPwmAttached[1] ? ledcRead(MOT_L_IN2) : 0,
+          motorPwmAttached[2] ? ledcRead(MOT_R_IN1) : 0,
+          motorPwmAttached[3] ? ledcRead(MOT_R_IN2) : 0
+        };
+        char payload[480];
         snprintf(payload, sizeof(payload),
           "{\"event\":\"us_data\","
           "\"distance_cm\":%.1f,\"raw_cm\":%.1f,"
-          "\"obstacle\":%s,\"mode\":\"%s\",\"scanning\":%s}",
+          "\"obstacle\":%s,\"mode\":\"%s\",\"scanning\":%s,"
+          "\"follow_status\":\"%s\",\"motors_running\":%s,\"last_watchdog_stop\":\"%s\","
+          "\"pwm_attached\":[%s,%s,%s,%s],\"pwm_duty\":[%lu,%lu,%lu,%lu],\"motor_command\":[%d,%d]}",
           dist, rawDist,
           obstacle ? "true" : "false",
           mode == US_MODE_MONITOR ? "monitor" : 
             (mode == US_MODE_FOLLOW ? "follow" : "scan"),
-          scanning ? "true" : "false");
+          scanning ? "true" : "false", followStatus,
+          motorsRunning ? "true" : "false", lastWatchdogStop,
+          motorPwmAttached[0] ? "true" : "false", motorPwmAttached[1] ? "true" : "false",
+          motorPwmAttached[2] ? "true" : "false", motorPwmAttached[3] ? "true" : "false",
+          (unsigned long)pwm[0], (unsigned long)pwm[1], (unsigned long)pwm[2], (unsigned long)pwm[3],
+          (int)motorSpeedLeft, (int)motorSpeedRight);
         
         enqueueCmdTelemetry(payload);
       }
@@ -1664,9 +1861,9 @@ void handleCommand(const char* json) {
 
 
    
-    userLedOverride = true;
-    rainbowLedEffect = false;
-    userLedOverrideUntil = millis() + LED_OVERRIDE_DURATION_MS;
+    ledEffect = LED_FX_NONE;
+    armLedOverride(ledDurationParam(doc["params"]));
+
     // ACK con info LED
     char ack[100];
     if (doc["params"].containsKey("led")) {
@@ -1683,19 +1880,116 @@ void handleCommand(const char* json) {
 
   // ── set_led_off ───────────────────────────────────────────────────────────
   else if (strcmp(cmd, "set_led_off") == 0) {
+    ledEffect = LED_FX_NONE;
     strip.clear();
     strip.show();
-    userLedOverride = false;
-    rainbowLedEffect = false;
+    armLedOverride(ledDurationParam(doc["params"]));
     enqueueCmdMessage("{\"ack\":\"set_led_off\"}");
   }
-
-  // ── set_led_rainbow: attiva l'animazione arcobaleno sulla catena ──
+  else if (strcmp(cmd, "set_led_auto") == 0) {
+    ledEffect = LED_FX_NONE;
+    userLedPermanent = false;
+    userLedOverride = false;
+    enqueueCmdMessage("{\"ack\":\"set_led_auto\"}");
+  }
   else if (strcmp(cmd, "set_led_rainbow") == 0) {
-    rainbowLedEffect = true;
-    userLedOverride = true;
-    userLedOverrideUntil = millis() + LED_OVERRIDE_DURATION_MS;
+    ledFxSpeed = constrain((int)(doc["params"]["speed"] | 5), 1, 10);
+    ledEffect = LED_FX_RAINBOW;
+    armLedOverride(ledDurationParam(doc["params"]));
     enqueueCmdMessage("{\"ack\":\"set_led_rainbow\"}");
+  }
+  else if (strcmp(cmd, "set_led_zone") == 0) {
+    const char* zone = doc["params"]["zone"] | "all";
+    const uint8_t r = doc["params"]["r"] | 0;
+    const uint8_t g = doc["params"]["g"] | 0;
+    const uint8_t b = doc["params"]["b"] | 0;
+    uint8_t start = 0, count = NEOPIXEL_COUNT;
+    if      (strcmp(zone, "existing") == 0) { start = NEOPIXEL_EXISTING_START;    count = NEOPIXEL_EXISTING_COUNT; }
+    else if (strcmp(zone, "left") == 0)     { start = NEOPIXEL_FRONT_LEFT_START;  count = NEOPIXEL_FRONT_COUNT; }
+    else if (strcmp(zone, "right") == 0)    { start = NEOPIXEL_FRONT_RIGHT_START; count = NEOPIXEL_FRONT_COUNT; }
+    else if (strcmp(zone, "front") == 0)    { start = NEOPIXEL_FRONT_LEFT_START;  count = NEOPIXEL_FRONT_COUNT * 2; }
+    else if (strcmp(zone, "custom") == 0)   { start = doc["params"]["start"] | 0; count = doc["params"]["count"] | 1; }
+    ledEffect = LED_FX_NONE;
+    setLedZoneColor(start, count, r, g, b);
+    armLedOverride(ledDurationParam(doc["params"]));
+    char ack[96];
+    snprintf(ack, sizeof(ack), "{\"ack\":\"set_led_zone\",\"zone\":\"%s\",\"start\":%d,\"count\":%d}", zone, start, count);
+    enqueueCmdMessage(ack);
+  }
+  else if (strcmp(cmd, "set_led_frame") == 0) {
+    const char* hex = doc["params"]["hex"] | "";
+    const size_t n = min((size_t)NEOPIXEL_COUNT, (size_t)(strlen(hex) / 6));
+    char buf[7] = {0};
+    for (size_t i = 0; i < n; i++) {
+      memcpy(buf, hex + i * 6, 6);
+      const uint32_t c = strtoul(buf, nullptr, 16);
+      strip.setPixelColor(i, strip.Color((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+    }
+    ledEffect = LED_FX_NONE;
+    strip.show();
+    armLedOverride(ledDurationParam(doc["params"]));
+    if (!(doc["params"]["quiet"] | false)) enqueueCmdMessage("{\"ack\":\"set_led_frame\"}");
+  }
+  else if (strcmp(cmd, "set_led_brightness") == 0) {
+    int br = constrain((int)(doc["params"]["brightness"] | 40), 5, 255);
+    strip.setBrightness(br);
+    strip.show();
+    char ack[64];
+    snprintf(ack, sizeof(ack), "{\"ack\":\"set_led_brightness\",\"brightness\":%d}", br);
+    enqueueCmdMessage(ack);
+  }
+  else if (strcmp(cmd, "set_led_effect") == 0) {
+    const LedEffect e = parseLedEffect(doc["params"]["effect"] | "none");
+    if (e == LED_FX_NONE) {
+      ledEffect = LED_FX_NONE;
+      userLedPermanent = false;
+      userLedOverride = false;
+    } else {
+      ledFxR = doc["params"]["r"] | 0;
+      ledFxG = doc["params"]["g"] | 120;
+      ledFxB = doc["params"]["b"] | 255;
+      ledFxSpeed = constrain((int)(doc["params"]["speed"] | 5), 1, 10);
+      ledEffect = e;
+      armLedOverride(ledDurationParam(doc["params"]));
+    }
+    char ack[80];
+    snprintf(ack, sizeof(ack), "{\"ack\":\"set_led_effect\",\"effect\":\"%s\"}", ledEffectName(e));
+    enqueueCmdMessage(ack);
+  }
+  else if (strcmp(cmd, "set_led_pattern") == 0) {
+    ledEffect = LED_FX_NONE;   // ferma il render mentre scriviamo
+    const bool append = doc["params"]["append"] | false;
+
+    JsonArrayConst pal = doc["params"]["palette"];
+    if (!pal.isNull()) {
+      ledPaletteCount = 0;
+      for (JsonVariantConst c : pal) {
+        if (ledPaletteCount >= LED_PALETTE_MAX) break;
+        ledPalette[ledPaletteCount++] = strtoul(c | "000000", nullptr, 16);
+      }
+    }
+    if (!append) ledPatternCount = 0;
+    for (JsonVariantConst fr : doc["params"]["frames"].as<JsonArrayConst>()) {
+      if (ledPatternCount >= LED_PATTERN_MAX_FRAMES) break;
+      const char* s = fr | "";
+      const size_t len = strlen(s);
+      for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++) {
+        const char ch = i < len ? s[i] : '0';
+        ledPatternFrames[ledPatternCount][i] = (ch >= '0' && ch <= '9') ? ch - '0' : 255;
+      }
+      ledPatternCount++;
+    }
+    ledPatternFrameMs = constrain((int)(doc["params"]["frame_ms"] | 150), 30, 5000);
+    ledPatternLoop = doc["params"]["loop"] | true;
+
+    if (ledPatternCount > 0 && ledPaletteCount > 0) {
+      ledPatternStartMs = millis();
+      ledEffect = LED_FX_PATTERN;
+      armLedOverride(ledDurationParam(doc["params"]));
+    }
+    char ack[96];
+    snprintf(ack, sizeof(ack), "{\"ack\":\"set_led_pattern\",\"frames\":%d,\"colors\":%d}", ledPatternCount, ledPaletteCount);
+    enqueueCmdMessage(ack);
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -1863,6 +2157,7 @@ void handleCommand(const char* json) {
 
   // ── stop ──────────────────────────────────────────────────────────────────
   else if (strcmp(cmd, "stop") == 0) {
+    cancelUsScan();
     motorStop();
     enqueueCmdMessage("{\"ack\":\"stop\"}");
   }
@@ -1890,7 +2185,7 @@ void handleCommand(const char* json) {
     ttsEndReceived = false;
     ttsPlaying = true;
     setState(SPEAKING);
-    userLedOverride = false;
+    if (!userLedPermanent && ledEffect == LED_FX_NONE) userLedOverride = false;
 
      // Imposta espressione dal server
     const char* expStr = doc["params"]["expression"] | (const char*)nullptr;
@@ -1931,7 +2226,7 @@ void handleCommand(const char* json) {
     ttsEndReceived = false;
     ttsPlaying = true;
     setState(PLAYING_MUSIC);
-    userLedOverride = false;
+    if (!userLedPermanent && ledEffect == LED_FX_NONE) userLedOverride = false;
 
     const char* title = doc["params"]["title"] | "Musica";
     display.showMusic(title);
@@ -1973,17 +2268,22 @@ void handleCommand(const char* json) {
   else if (strcmp(cmd, "us_set_mode") == 0) {
     const char* modeStr = doc["params"]["mode"].as<const char*>();
     if (modeStr) {
+      if (strcmp(modeStr, "scan") == 0) {
+        bool accepted = requestUsScan();
+        enqueueCmdMessage(accepted ? "{\"ack\":\"us_set_mode\",\"mode\":\"scan\"}"
+                                   : "{\"ack\":\"us_set_mode\",\"status\":\"busy\"}");
+        return;
+      }
       xSemaphoreTake(usMutex, portMAX_DELAY);
       if (strcmp(modeStr, "monitor") == 0) {
         usState.mode = US_MODE_MONITOR;
         usState.followActive = false;
       } else if (strcmp(modeStr, "follow") == 0) {
+        lastWatchdogStop = "none";
         usState.mode = US_MODE_FOLLOW;
         usState.followActive = true;
-        usState.followSpeed = doc["params"]["speed"] | 120;
-      } else if (strcmp(modeStr, "scan") == 0) {
-        usState.mode = US_MODE_MONITOR;  // Torna a monitor dopo scan
-        usState.scanRequested = true;
+        int requestedSpeed = doc["params"]["speed"] | US_FOLLOW_PWM_DEFAULT;
+        usState.followSpeed = constrain(requestedSpeed, US_FOLLOW_PWM_MIN, 255);
       }
       xSemaphoreGive(usMutex);
       
@@ -2004,10 +2304,15 @@ void handleCommand(const char* json) {
   // ── us_scan ───────────────────────────────────────────────────────────────
   // {"cmd":"us_scan"} — shortcut per avviare scansione
   else if (strcmp(cmd, "us_scan") == 0) {
-    xSemaphoreTake(usMutex, portMAX_DELAY);
-    usState.scanRequested = true;
-    xSemaphoreGive(usMutex);
-    enqueueCmdMessage("{\"ack\":\"us_scan\",\"status\":\"started\"}");
+    bool accepted = requestUsScan();
+    enqueueCmdMessage(accepted ? "{\"ack\":\"us_scan\",\"status\":\"started\"}"
+                               : "{\"ack\":\"us_scan\",\"status\":\"busy\"}");
+  }
+
+  else if (strcmp(cmd, "us_stop_scan") == 0) {
+    bool active = cancelUsScan();
+    enqueueCmdMessage(active ? "{\"ack\":\"us_stop_scan\",\"status\":\"stopping\"}"
+                             : "{\"ack\":\"us_stop_scan\",\"status\":\"idle\"}");
   }
 
   // ── us_follow_config ──────────────────────────────────────────────────────
@@ -2015,7 +2320,8 @@ void handleCommand(const char* json) {
   else if (strcmp(cmd, "us_follow_config") == 0) {
     // Nota: per renderli dinamici, dovremmo usare variabili invece di #define
     // Per ora logghiamo e usiamo i default
-    uint8_t speed = doc["params"]["speed"] | 120;
+    int requestedSpeed = doc["params"]["speed"] | US_FOLLOW_PWM_DEFAULT;
+    uint8_t speed = constrain(requestedSpeed, US_FOLLOW_PWM_MIN, 255);
     xSemaphoreTake(usMutex, portMAX_DELAY);
     usState.followSpeed = speed;
     xSemaphoreGive(usMutex);
@@ -2279,7 +2585,7 @@ void taskMic(void* param) {
         speechStartMs = millis();
         setState(LISTENING); 
         // Disattiva LED override quando si inizia ad ascoltare
-        userLedOverride = false;
+        if (!userLedPermanent && ledEffect == LED_FX_NONE) userLedOverride = false;
         Serial.println("[VAD] Inizio parlato");
       }
 
@@ -2412,23 +2718,14 @@ void taskStatusLed(void* param) {
 
     // Se l'utente ha impostato un colore LED, non sovrascrivere
     if (userLedOverride) {
-      if (millis() < userLedOverrideUntil) {
-        if (rainbowLedEffect) {
-          const uint16_t offset = (uint16_t)(tick * 700);
-          for (uint16_t i = 0; i < NEOPIXEL_COUNT; i++) {
-            const uint16_t hue = offset + (uint32_t)i * 65535UL / NEOPIXEL_COUNT;
-            strip.setPixelColor(i, strip.ColorHSV(hue, 255, 255));
-          }
-          strip.show();
-        }
-        // Override attivo — non toccare i LED
-        lastState = (RobotState)-1;  // reset per rientrare correttamente dopo
-        vTaskDelay(pdMS_TO_TICKS(80));
+      if (userLedPermanent || (int32_t)(userLedOverrideUntil - millis()) > 0) {
+        if (ledEffect != LED_FX_NONE) renderLedEffect();
+        lastState = (RobotState)-1;
+        vTaskDelay(pdMS_TO_TICKS(ledEffect != LED_FX_NONE ? 30 : 80));
         continue;
       } else {
-        // Override scaduto — torna al controllo automatico
         userLedOverride = false;
-        rainbowLedEffect = false;
+        ledEffect = LED_FX_NONE;
         Serial.println("[LED] Override scaduto, torno a status.");
       }
     }
@@ -2592,6 +2889,7 @@ void taskMotorWatchdog(void* param) {
     if (motorsRunning) {
       // Check timeout durata
       if (motorStopTime > 0 && millis() >= motorStopTime) {
+        lastWatchdogStop = "timeout";
         Serial.println("[MOT] Timeout durata raggiunto.");
         motorStop();
 
@@ -2603,6 +2901,7 @@ void taskMotorWatchdog(void* param) {
 
       // Sicurezza: ferma se disconnesso
       if (!wsCmdConnected) {
+        lastWatchdogStop = "disconnected";
         Serial.println("[MOT] Disconnesso — stop sicurezza!");
         motorStop();
       }
@@ -2647,9 +2946,7 @@ void taskBumperMonitor(void* param) {
       motorStop();
 
       // LED flash rosso
-      userLedOverride = true;
-      userLedOverrideUntil = millis() + 2000;
-      setLedColor(255, 0, 0);
+      ledFlash(255, 0, 0, 2000);
 
       // Notifica server
       if (wsCmdConnected) {
@@ -2673,9 +2970,7 @@ void taskBumperMonitor(void* param) {
       motorStop();
 
       // LED flash rosso
-      userLedOverride = true;
-      userLedOverrideUntil = millis() + 2000;
-      setLedColor(255, 0, 0);
+      ledFlash(255, 0, 0, 2000);
 
       // Notifica server
       if (wsCmdConnected) {
@@ -2863,10 +3158,6 @@ void taskSensors(void* param) {
                     (now - sensorState.lastTapMs > TAP_COOLDOWN_MS);
 
 
-      // if (tapNow) {
-      //   Serial.printf("[SENS] 🤜 TAP rilevato! Intensità: %.2fg (dev: %.2f)\n", 
-      //                 accelMag, deviation);
-
       if (tapNow) {
         Serial.printf("[SENS] 🤜 TAP rilevato! Intensità: %.2fg (delta: %.2f)\n", 
                       accelMag, deltaAccel);
@@ -2887,9 +3178,7 @@ void taskSensors(void* param) {
         }
 
         // Feedback visivo immediato
-        userLedOverride = true;
-        userLedOverrideUntil = millis() + 1500;
-        setLedColor(255, 100, 0); // arancione flash
+        ledFlash(255, 100, 0, 1500);  // arancione flash
       }
       // Aggiorna il valore per il prossimo ciclo (mettilo subito dopo l'if del tapNow)
       lastAccelMag = accelMag;
@@ -2919,9 +3208,7 @@ void taskSensors(void* param) {
         }
 
         // Feedback: LED rosso lampeggiante
-        userLedOverride = true;
-        userLedOverrideUntil = millis() + 3000;
-        setLedColor(255, 0, 0);
+        ledFlash(255, 0, 0, 3000);
       }
 
       // Reset tilt quando torna in posizione
@@ -2933,7 +3220,8 @@ void taskSensors(void* param) {
         if (wsCmdConnected) {
           enqueueCmdMessage("{\"event\":\"tilt_recovered\"}");
         }
-        userLedOverride = false;
+
+        if (!userLedPermanent) userLedOverride = false;
         Serial.println("[SENS] ✓ Inclinazione recuperata.");
       }
       wasTilted = isTilted;
@@ -2954,9 +3242,7 @@ void taskSensors(void* param) {
 
         // Stop motori per sicurezza
         motorStop();
-        setLedColor(255, 0, 0);
-        userLedOverride = true;
-        userLedOverrideUntil = millis() + 5000;
+        ledFlash(255, 0, 0, 5000);
 
         // La sicurezza locale non dipende dalla rete o dallo stato della coda.
         if (wsCmdConnected) {

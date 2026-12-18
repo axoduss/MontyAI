@@ -67,9 +67,16 @@ Campo opzionale: "display":{{...}}
 {_EMOTIONS_STR}
 
 ═══ COMANDI ═══
-LED:
+LED (duration_ms opzionale: default 60000, 0 = finché non cambi):
 - set_led: {{"r":0-255,"g":0-255,"b":0-255}} oppure {{"led":0-19,"r","g","b"}} per singolo LED
-- set_led_off: {{}}
+- set_led_zone: {{"zone":"existing|left|right|front|all","r","g","b"}}
+- set_led_effect: {{"effect":"rainbow|breathe|scanner|blink|none","r","g","b","speed":1-10}}
+- set_led_brightness: {{"brightness":5-255}}
+- set_led_off: {{}} (spegne) · set_led_auto: {{}} (torna ai colori di stato)
+- set_led_pattern: animazione libera inventata da te.
+  {{"palette":["RRGGBB",...max 10],"frames":["20 cifre 0-9, una per LED",...max 15],"frame_ms":30-5000,"loop":true}}
+  LED 0-3 = corpo, 4-11 = fronte sinistro, 12-19 = fronte destro.
+  Esempio "freccia a destra": palette ["000000","ffaa00"], frames ["00000000000011110000","00000000000000001111"]
 
 MOTORI (speed:0-255, duration_ms:0-10000, USA SEMPRE duration_ms>0):
 - move_forward/move_backward/turn_left/turn_right: {{"speed":150,"duration_ms":2000}}
@@ -79,8 +86,9 @@ ULTRASUONI (sensore frontale HC-SR04, anticollisione sempre attiva):
 - us_get_distance: {{}} → risponde con distanza attuale in cm
 - us_set_mode: {{"mode":"monitor|follow|scan"}} (monitor=anticollisione, follow=segui persona, scan=mappa 360°)
 - us_scan: {{}} → avvia scansione 360° per creare mappa dell'ambiente
+- us_stop_scan: {{}} → interrompe la scansione 360°
 - us_stop_follow: {{}} → ferma modalità follow-me
-- us_follow_config: {{"speed":120}} → configura velocità follow (60-255)
+- us_follow_config: {{"speed":200}} → configura velocità massima follow (160-255)
 - us_calibrate_yaw: {{}} → resetta orientamento a 0°
 NOTA: L'anticollisione è SEMPRE attiva. Se chiedi di andare avanti e c'è un ostacolo, il robot si ferma da solo.
 
@@ -138,6 +146,7 @@ class RobotState:
         self.audio_lock = asyncio.Lock() 
         self.is_recording = False
         self.music_active = False
+        self.last_vu_broadcast: float = 0.0
         self.current_state = "idle"
         self.led_color = {"r": 0, "g": 0, "b": 0}
         self.current_emotion = "neutral"          
@@ -154,6 +163,7 @@ class RobotState:
         self.us_obstacle: bool = False           # ostacolo rilevato
         self.us_mode: str = "monitor"            # monitor | follow | scan
         self.us_scanning: bool = False           # scansione in corso
+        self.us_follow_diagnostics: dict = {}
         self.us_scan_data: list[dict] = []       # dati ultima scansione [{a:angolo, d:distanza}, ...]
         self.us_scan_progress: int = 0           # % completamento scansione
         self.us_yaw: float = 0.0                 # heading corrente dal IMU
@@ -231,6 +241,15 @@ def pcm16_bytes_to_float32(raw: bytes) -> np.ndarray:
     """Converte buffer PCM16 little-endian in float32 normalizzato [-1, 1]."""
     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
     return samples / 32768.0
+
+
+def pcm16_rms(raw: bytes) -> int:
+    """RMS di un buffer PCM16 LE, robusto a lunghezze dispari."""
+    n = len(raw) // 2 * 2
+    if n == 0:
+        return 0
+    s = np.frombuffer(raw[:n], dtype=np.int16).astype(np.float32)
+    return int(np.sqrt(np.mean(s * s)))
 
 
 def transcribe_audio(raw_bytes: bytes) -> str:
@@ -663,6 +682,7 @@ async def _core_pipeline(text: str):
     # =========================================================================
     if skill_commands and speech:
         log.info("[Core Pipeline] Riproduzione speech di attesa: '%s'", speech)
+        robot.log_event("dialogue_response", {"text": speech, "emotion": emotion, "intermediate": True})
         await set_robot_state("speaking")
         await synthesize_and_send(speech, emotion)
         await set_robot_state("processing") # Torna in stato processing per l'attesa
@@ -732,6 +752,10 @@ async def _core_pipeline(text: str):
     if emotion not in VALID_EMOTIONS:
         log.warning("[Core Pipeline] Emozione '%s' non valida, uso 'neutral'", emotion)
         emotion = "neutral"
+
+    # La dashboard mostra il testo finale, incluso l'eventuale secondo passaggio.
+    if speech:
+        robot.log_event("dialogue_response", {"text": speech, "emotion": emotion})
     
 
     log.info("[Core Pipeline] emotion=%s, hw_commands=%d, skills=%d, display=%s, speech=%s, music=%s",
@@ -850,10 +874,11 @@ async def notify_timer_finished(seconds: int):
 
 COMMAND_CATEGORIES = {
     "motor": {"move_forward", "move_backward", "turn_left", "turn_right", "stop"},
-    "led":   {"set_led", "set_led_off", "set_led_rainbow"},
+    "led": {"set_led", "set_led_off", "set_led_rainbow", "set_led_auto", "set_led_zone",
+            "set_led_frame", "set_led_brightness", "set_led_effect", "set_led_pattern"},
     "display": {"display_expression", "display_look", "display_text", 
                 "display_progress", "display_icon", "display_split", "display_eyes"},
-    "ultrasonic": {"us_get_distance", "us_set_mode", "us_scan", 
+    "ultrasonic": {"us_get_distance", "us_set_mode", "us_scan", "us_stop_scan",
                "us_stop_follow", "us_follow_config", "us_get_scan_data",
                "us_calibrate_yaw"},
     "servo": {"set_servo", "servo_sweep"},       # futuro
@@ -947,12 +972,13 @@ async def execute_command(cmd_obj: dict):
         return result
     
     allowed = {
-        "set_led", "set_led_off", "set_led_rainbow",
+        "set_led", "set_led_off", "set_led_rainbow", "set_led_auto", "set_led_zone",
+        "set_led_frame", "set_led_brightness", "set_led_effect", "set_led_pattern",
         "move_forward", "move_backward",
         "turn_left", "turn_right", "stop",
         "display_expression", "display_look", "display_text",
         "display_progress", "display_icon", "display_split", "display_eyes",
-        "us_get_distance", "us_set_mode", "us_scan",
+        "us_get_distance", "us_set_mode", "us_scan", "us_stop_scan",
         "us_stop_follow", "us_follow_config", "us_get_scan_data",
         "us_calibrate_yaw"
     }
@@ -1035,10 +1061,10 @@ async def execute_command(cmd_obj: dict):
             log.warning("[CMD] Modalità US '%s' non valida, uso 'monitor'", mode)
             params["mode"] = "monitor"
         if mode == "follow":
-            params["speed"] = max(60, min(255, int(params.get("speed", 120))))
+            params["speed"] = max(160, min(255, int(params.get("speed", 200))))
 
     if cmd == "us_follow_config":
-        params["speed"] = max(60, min(255, int(params.get("speed", 120))))
+        params["speed"] = max(160, min(255, int(params.get("speed", 200))))
         if "target_cm" in params:
             params["target_cm"] = max(30, min(300, int(params["target_cm"])))
             
@@ -1230,12 +1256,18 @@ async def ws_audio(ws: WebSocket):
                 break
 
             if "bytes" in msg:
+                chunk = msg["bytes"]
                 # Ignora audio se il robot sta parlando (evita eco/feedback)
                 #if robot.current_state == "speaking":
                 if robot.current_state in ["speaking", "processing"]:
                     log.debug("[WS Audio] Skip audio chunk: robot is speaking or processing")
                     continue
                     
+                # ── VU-meter dashboard (max ~10 msg/s) ──
+                now = time.time()
+                if robot.dashboard_ws and now - robot.last_vu_broadcast >= 0.1:
+                    robot.last_vu_broadcast = now
+                    robot.log_event("audio_chunk", {"rms": pcm16_rms(chunk), "bytes": len(chunk)})
                 
                 # Durante musica: accumula per rilevare "stop"
                 if robot.music_active:
@@ -1254,7 +1286,6 @@ async def ws_audio(ws: WebSocket):
                 
                 
                 # Stato normale: accumula
-                chunk = msg["bytes"]
                 robot.is_recording = True
                 async with robot.audio_lock:
                     robot.audio_buffer.append(chunk)
@@ -1363,6 +1394,8 @@ async def ws_cmd(ws: WebSocket):
                 # ACK comandi
                 elif data.get("ack"):
                     ack_type = data["ack"]
+                    if ack_type == "us_scan" and data.get("status") == "busy":
+                        robot.us_scanning = True
                     log.info("[WS Cmd] ACK: %s", data)
                     robot.log_event("esp32_ack", data)
 
@@ -1542,7 +1575,14 @@ async def ws_cmd(ws: WebSocket):
                     robot.us_raw_distance = data.get("raw_cm", -1.0)
                     robot.us_obstacle = data.get("obstacle", False)
                     robot.us_mode = data.get("mode", "monitor")
-                    robot.us_scanning = data.get("scanning", False)
+                    # I report periodici in coda possono precedere scan_started.
+                    # Gli eventi finali chiudono la scansione.
+                    robot.us_scanning = robot.us_scanning or data.get("scanning", False)
+                    robot.us_follow_diagnostics = {
+                        key: data.get(key) for key in
+                        ("follow_status", "motors_running", "last_watchdog_stop",
+                         "pwm_attached", "pwm_duty", "motor_command")
+                    }
                     # I report ultrasonici periodici possono non includere lo yaw.
                     # In quel caso conserva l'ultimo valore ricevuto dai sensori.
                     if "yaw" in data:
@@ -1558,6 +1598,7 @@ async def ws_cmd(ws: WebSocket):
                             "obstacle": robot.us_obstacle,
                             "mode": robot.us_mode,
                             "scanning": robot.us_scanning,
+                            **robot.us_follow_diagnostics,
                         }
                         if "yaw" in data:
                             us_payload["yaw"] = robot.us_yaw
@@ -1572,7 +1613,7 @@ async def ws_cmd(ws: WebSocket):
                     motor_abort_event.set()
                     
                     # Reazione LLM (solo se idle, per non interrompere conversazioni)
-                    if robot.current_state == "idle":
+                    if robot.current_state == "idle" and not robot.us_scanning:
                         asyncio.create_task(safe_run_pipeline_from_text(
                             f"[EVENTO AUTOMATICO] Il sensore ultrasuoni ha rilevato un ostacolo a {dist:.0f} cm "
                             f"e ti sei fermato automaticamente. Commenta brevemente."
@@ -1602,6 +1643,9 @@ async def ws_cmd(ws: WebSocket):
                     robot.log_event("scan_started", {})
 
                 elif data.get("event") == "scan_point":
+                    # I punti sono telemetria e possono arrivare dopo l'evento finale.
+                    if not robot.us_scanning:
+                        continue
                     # Punto singolo della scansione (aggiornamento live)
                     step = data.get("step", 0)
                     angle = data.get("angle", 0)
@@ -1632,6 +1676,10 @@ async def ws_cmd(ws: WebSocket):
                         "data": scan_data,
                     })
 
+                elif data.get("event") == "scan_stopped":
+                    robot.us_scanning = False
+                    robot.log_event("scan_stopped", {})
+
     except WebSocketDisconnect:
         log.info("[WS Cmd] ESP32 disconnesso (WebSocketDisconnect).")
     except RuntimeError as e:
@@ -1641,6 +1689,7 @@ async def ws_cmd(ws: WebSocket):
     finally:
         if robot.cmd_ws is ws:
             robot.cmd_ws = None
+            robot.us_scanning = False
             robot.log_event("esp32_cmd_disconnected", {})
 
 
@@ -1671,6 +1720,7 @@ async def ws_dashboard(ws: WebSocket):
             "esp32_audio": robot.audio_ws is not None,
             "esp32_cmd":   robot.cmd_ws is not None,
              "ultrasonic": {
+                **robot.us_follow_diagnostics,
                 "distance_cm": robot.us_distance,
                 "obstacle": robot.us_obstacle,
                 "mode": robot.us_mode,
@@ -1729,11 +1779,14 @@ async def ws_dashboard(ws: WebSocket):
                     
                     elif us_cmd == "set_mode":
                         mode = us_params.get("mode", "monitor")
-                        speed = us_params.get("speed", 120)
+                        speed = us_params.get("speed", 200)
                         await execute_command({"cmd": "us_set_mode", "params": {"mode": mode, "speed": speed}})
                     
                     elif us_cmd == "scan":
                         await execute_command({"cmd": "us_scan", "params": {}})
+
+                    elif us_cmd == "stop_scan":
+                        await execute_command({"cmd": "us_stop_scan", "params": {}})
                     
                     elif us_cmd == "stop_follow":
                         await execute_command({"cmd": "us_stop_follow", "params": {}})
@@ -1742,7 +1795,7 @@ async def ws_dashboard(ws: WebSocket):
                         await execute_command({"cmd": "us_calibrate_yaw", "params": {}})
                     
                     elif us_cmd == "follow_config":
-                        speed = us_params.get("speed", 120)
+                        speed = us_params.get("speed", 200)
                         await execute_command({"cmd": "us_follow_config", "params": {"speed": speed}})
 
                 # ── Richiesta dati scansione dalla dashboard ──────────────────
