@@ -25,6 +25,7 @@ memory.md
 voices/
 backup/
 DEV/
+tests/
 .codex-build
 it_IT-paola-medium.onnx
 it_IT-paola-medium.onnx.json
