@@ -146,8 +146,6 @@ The firmware aborts the mission in case of tilt, fall, contact (bumper), loss of
 
 During the scan, the firmware detects the sign of the yaw rate to determine right-hand rotation.
 
-> **Note:** to use the exploration feature, update the ESP32-S3 firmware, the server, and the dashboard **together**.
-
 ## Skills
 
 The system supports a modular skill architecture:
@@ -171,8 +169,6 @@ The robot can express different emotions through the eye display:
 `soul.md` describes Monty's initial personality. The model may propose updates to it only for significant changes or stable preferences; the server accepts structured proposals, saves them, and announces every change by voice.
 
 `memory.md` collects durable facts and preferences — with dates — that emerge from conversations and from significant events of the robot or of the skills. The server creates either file automatically if missing; you can view or edit them manually at any time.
-
-`memory.md` stays local and is excluded from Git, so personal memories are never shared with the repository.
 
 When the ESP32 finishes booting and audio and commands are connected, Monty invents and speaks a personalized greeting — once per power-on — drawing on its character and any persistent memories.
 
