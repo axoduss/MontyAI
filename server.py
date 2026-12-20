@@ -1835,6 +1835,7 @@ async def ws_cmd(ws: WebSocket):
                             "tilt": data.get("tilt"),
                             "state": data.get("state"),
                             "yaw": data.get("yaw"),
+                            "floor": data.get("floor"),
                         })
 
                 elif data.get("event") == "tap_detected":
@@ -2010,7 +2011,7 @@ async def ws_cmd(ws: WebSocket):
 
                 elif data.get("event") == "scan_stopped":
                     robot.us_scanning = False
-                    robot.log_event("scan_stopped", {})
+                    robot.log_event("scan_stopped", {"reason": data.get("reason", "scan_interrupted")})
 
     except WebSocketDisconnect:
         log.info("[WS Cmd] ESP32 disconnesso (WebSocketDisconnect).")

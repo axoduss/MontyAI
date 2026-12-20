@@ -633,6 +633,11 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
           <div class="sensor-row"><span>🔽</span><span id="sens-press" class="sensor-val">-- hPa</span></div>
           <div class="alert" id="freefall-alert">🆘 FREEFALL!</div>
         </div>
+        <div class="sensor-box"><h4>Pavimento · CNY70</h4>
+          <div class="sensor-row"><span>SX</span><span id="sens-floor-left" class="sensor-val">--</span><div class="sensor-bar-wrap"><div class="sensor-bar" id="bar-floor-left" style="width:0%"></div></div></div>
+          <div class="sensor-row"><span>DX</span><span id="sens-floor-right" class="sensor-val">--</span><div class="sensor-bar-wrap"><div class="sensor-bar" id="bar-floor-right" style="width:0%"></div></div></div>
+          <p class="sub">Valori ADC grezzi, da 0 a 4095.</p>
+        </div>
       </div>
     </section>
 
@@ -651,7 +656,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;heigh
         <p class="sub" id="explore-reason" role="status" aria-live="polite">In attesa di stato dal robot.</p>
         <div class="sub">Registro decisioni</div>
         <ol id="explore-log" style="max-height:160px;overflow:auto;margin:6px 0;padding-left:22px;font-size:12px"></ol>
-        <p class="sub">Usare su un piano libero da scale e dislivelli. Monty non dispone di sensori verso il basso. Per una scansione singola, arrestare prima la missione e usare Scan 360°.</p>
+        <p class="sub">Usare su un piano libero da scale e dislivelli. I CNY70 non sono integrati nell'anticaduta. Per una scansione singola, arrestare prima la missione e usare Scan 360°.</p>
       </div>
       <div class="cols">
         <div class="card">
@@ -1241,7 +1246,7 @@ function handleMessage(data) {
     document.getElementById('scan-status').textContent = `Interrotta: ${usScanData.length} punti`;
     document.getElementById('scan-status').style.color = 'var(--text-dim)';
     updateUsModeBadge(usMode);
-    log('scan_stopped', 'Scansione interrotta.');
+    log('scan_stopped', exploreReasons[data.reason] || 'Scansione interrotta.');
     drawRadarMap();
   }
   if (type === 'scan_data') {
@@ -1507,6 +1512,14 @@ let freefallActive = false;
 
 function updateSensorDisplay(data) {
   lastSensorData = data;
+
+  for (const side of ['left', 'right']) {
+    const value = data.floor?.[side];
+    const valid = Number.isFinite(value) && value >= 0 && value <= 4095;
+    setEl('sens-floor-' + side, valid ? String(value) : '--');
+    const bar = document.getElementById('bar-floor-' + side);
+    if (bar) bar.style.width = (valid ? value / 4095 * 100 : 0) + '%';
+  }
 
   const accel = data.accel || {};
   const gyro = data.gyro || {};
@@ -1805,7 +1818,8 @@ const exploreReasons = {
   driving: 'Avanzamento', reassess: 'Nuova valutazione', front_not_clear: 'Spazio frontale insufficiente',
   stop_requested: 'Arresto richiesto', paused_by_user: 'Pausa richiesta',
   start_unavailable: 'Avvio non disponibile. Verificare connessione, sensori e modalità attiva.',
-  scan_interrupted: 'Scansione interrotta', no_clear_direction: 'Nessun passaggio sufficientemente libero',
+  scan_interrupted: 'Scansione interrotta', rotation_timeout: 'Rotazione non rilevata entro 2 secondi. Verificare motori e IMU.',
+  yaw_inconsistent: 'Lo yaw cambia in un verso incoerente durante la rotazione.', no_clear_direction: 'Nessun passaggio sufficientemente libero',
   forward_blocked: 'Avanzamento bloccato', turn_timeout: 'Rotazione scaduta',
   connection_lost: 'Connessione al robot persa', imu_stale: 'Dati IMU non aggiornati',
   unstable: 'Inclinazione o caduta rilevata', mission_timeout: 'Durata massima raggiunta',
@@ -2346,19 +2360,23 @@ function motorCmd(cmd) {
 function motorPress(event, cmd) {
   event.preventDefault();
   if (heldMotorCommand) motorCmd('stop');
+  motorHoldMode = +document.getElementById('sl-duration').value === 0;
   heldMotorCommand = true;
   try { event.currentTarget.setPointerCapture(event.pointerId); } catch (e) {}
   motorCmd(cmd);
 }
 
-function motorRelease() {
+function motorRelease(event) {
   if (!heldMotorCommand) return;
   heldMotorCommand = false;
-  motorCmd('stop');
+  if (motorHoldMode || (event && event.type !== 'pointerup')) motorCmd('stop');
 }
 
 function stopHeldMotor() {
-  if (heldMotorCommand) motorRelease();
+  if (heldMotorCommand) {
+    heldMotorCommand = false;
+    motorCmd('stop');
+  }
 }
 
 function updateMotorSliders() {

@@ -106,6 +106,7 @@ static void exploreTick(float rawDistance, bool freshDistance) {
       xSemaphoreTake(usMutex, portMAX_DELAY);
       bool busy = usState.scanRequested || usState.scanInProgress;
       bool complete = usState.scanComplete;
+      const char* scanReason = usScanStopReason;
       float angles[36], distances[36];
       uint8_t count = usState.scanPoints;
       if (!busy && complete) {
@@ -116,7 +117,9 @@ static void exploreTick(float rawDistance, bool freshDistance) {
       xSemaphoreGive(usMutex);
       if (!busy) {
         if (!complete || count < 3) {
-          exploreEndLocked(EXP_OFF, "scan_interrupted");
+          exploreEndLocked(EXP_OFF, scanReason);
+        } else if (usRightYawSign == 0) {
+          exploreEndLocked(EXP_OFF, "yaw_inconsistent");
         } else {
           // Prefer a wide opening, with a bias toward the current heading.
           float best = -10000, target = 0;
@@ -163,7 +166,7 @@ static void exploreTick(float rawDistance, bool freshDistance) {
       exploreEndLocked(EXP_OFF, "turn_timeout");
     } else {
       exploreAwaitFront = false;
-      if (diff > 0) {
+      if (diff * usRightYawSign > 0) {
         if (!motorsRunning || motorSpeedLeft <= 0 || motorSpeedRight >= 0) motorTurnRight(exploreSpeed);
       } else {
         if (!motorsRunning || motorSpeedLeft >= 0 || motorSpeedRight <= 0) motorTurnLeft(exploreSpeed);

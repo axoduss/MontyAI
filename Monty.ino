@@ -20,6 +20,7 @@
 #include <ArduinoJson.h>
 #include <Adafruit_NeoPixel.h>
 #include "driver/i2s.h"
+#include "driver/rtc_io.h"
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BMP280.h>
 #include <MPU6500_WE.h> 
@@ -83,6 +84,10 @@ enum LedEffect : uint8_t { LED_FX_NONE, LED_FX_RAINBOW, LED_FX_BREATHE, LED_FX_S
 #define BUMPER_LEFT_PIN   GPIO_NUM_47
 #define BUMPER_RIGHT_PIN  GPIO_NUM_11
 #define BUMPER_DEBOUNCE_MS 50  // debounce software
+
+// CNY70 rivolti verso il pavimento, ingressi analogici ADC1
+#define FLOOR_LEFT_PIN   7
+#define FLOOR_RIGHT_PIN  8
 
 // ─── ULTRASUONI HC-SR04 RCWL-9620 ─────────────────────────────────────────────
 #define I2C2_SDA              GPIO_NUM_10
@@ -219,6 +224,7 @@ EyeExpression serverExpression = EXP_NEUTRAL;
 
 // Struttura per stato sensori (condivisa con altri task se necessario)
 struct SensorState {
+  uint16_t floorLeftRaw, floorRightRaw;  // ADC 12 bit (0-4095)
   // BMP280
   float temperature;
   float pressure;
@@ -1513,7 +1519,11 @@ void usScan360() {
 
   if (cancelled) {
     motorStop();
-    if (wsCmdConnected) enqueueCmdMessage("{\"event\":\"scan_stopped\"}");
+    if (wsCmdConnected) {
+      char payload[100];
+      snprintf(payload, sizeof(payload), "{\"event\":\"scan_stopped\",\"reason\":\"%s\"}", stopReason);
+      enqueueCmdMessage(payload);
+    }
     display.showEyes();
     Serial.println("[US-SCAN] Scansione interrotta.");
     return;
@@ -3078,6 +3088,14 @@ void taskBumperMonitor(void* param) {
 
 // ─── SETUP SENSORI I2C ───────────────────────────────────────────────────────
 void setupSensors() {
+  analogReadResolution(12);
+  // Inizializza i canali ADC prima di abilitare i pull-up RTC.
+  analogRead(FLOOR_LEFT_PIN);
+  analogRead(FLOOR_RIGHT_PIN);
+  analogSetPinAttenuation(FLOOR_LEFT_PIN, ADC_11db);
+  analogSetPinAttenuation(FLOOR_RIGHT_PIN, ADC_11db);
+  rtc_gpio_pullup_en((gpio_num_t)FLOOR_LEFT_PIN);
+  rtc_gpio_pullup_en((gpio_num_t)FLOOR_RIGHT_PIN);
   Wire.begin(I2C_SDA, I2C_SCL);
   Serial.println("[SENS] Inizializzazione I2C...");
 
@@ -3196,6 +3214,13 @@ void taskSensors(void* param) {
     // ══════════════════════════════════════════════════════════════════════════
     if (now - lastReadMs >= SENSOR_READ_INTERVAL_MS) {
       lastReadMs = now;
+
+      uint16_t floorLeft = analogRead(FLOOR_LEFT_PIN);
+      uint16_t floorRight = analogRead(FLOOR_RIGHT_PIN);
+      xSemaphoreTake(sensorMutex, portMAX_DELAY);
+      sensorState.floorLeftRaw = floorLeft;
+      sensorState.floorRightRaw = floorRight;
+      xSemaphoreGive(sensorMutex);
 
       // Lettura MPU6500
       xyzFloat gValue = mpu.getGValues();
@@ -3387,6 +3412,8 @@ void taskSensors(void* param) {
         float tiltX = sensorState.tiltAngleX;
         float tiltY = sensorState.tiltAngleY;
         float mag = sensorState.accelMagnitude;
+        unsigned int floorLeft = sensorState.floorLeftRaw;
+        unsigned int floorRight = sensorState.floorRightRaw;
         xSemaphoreGive(sensorMutex);
 
         // Payload JSON completo
@@ -3398,12 +3425,14 @@ void taskSensors(void* param) {
           "\"gyro\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},"
           "\"tilt\":{\"x\":%.1f,\"y\":%.1f},"
           "\"yaw\":%.1f,"
+          "\"floor\":{\"left\":%u,\"right\":%u},"
            "\"state\":{\"tap\":%s,\"tilt\":%s,\"freefall\":%s}}",
           temp, press,
           ax, ay, az, mag,
           gx, gy, gz,
           tiltX, tiltY,
           imuYawDeg,
+          floorLeft, floorRight,
           sensorState.tapDetected ? "true" : "false",
           sensorState.tiltAlert ? "true" : "false",
           sensorState.freefallDetected ? "true" : "false");

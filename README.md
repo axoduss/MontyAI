@@ -6,7 +6,7 @@ Nel tab **Esplorazione** si può avviare, mettere in pausa, riprendere o arresta
 
 Per una scansione singola, arrestare la missione e usare **Scan 360°**. Durante la missione i comandi di movimento manuale e Follow sono riservati all’autonomia. Il pulsante di arresto generale resta disponibile.
 
-Il firmware arresta la missione in caso di inclinazione, caduta, contatto, perdita della connessione al server o dati IMU non aggiornati. In avanzamento controlla anche la distanza frontale. Il sensore frontale non rileva tutti gli ostacoli laterali o i dislivelli. Provare inizialmente su un piano libero da scale, con il robot sorvegliato. La direzione positiva dello yaw deve corrispondere alla rotazione a destra, come nella scansione esistente.
+Il firmware arresta la missione in caso di inclinazione, caduta, contatto, perdita della connessione al server o dati IMU non aggiornati. In avanzamento controlla anche la distanza frontale. Il sensore frontale non rileva tutti gli ostacoli laterali o i dislivelli. Provare inizialmente su un piano libero da scale, con il robot sorvegliato. Durante la scansione il firmware rileva il segno dello yaw per la rotazione a destra.
 
 Per usare questa funzione aggiornare il firmware ESP32-S3, il server e la dashboard insieme.
 
